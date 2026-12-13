@@ -40,6 +40,7 @@ byte for byte, each confirmed delete stayed deleted, and nothing was invented.
 | `tests/` | Unit tests, including torn-record and bit-flip recovery tests |
 | `tools/killtest/` | Kill-test runner and the child process it kills |
 | `tools/bench/bench_fsync.cc` | fsync / fdatasync / group-commit cost, for the flush-policy ADR |
+| `scripts/d2-recovery.sh` | D2: recovery time by WAL size |
 | `docs/adr/` | Decisions |
 
 ## License
