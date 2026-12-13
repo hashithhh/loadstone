@@ -1,0 +1,10 @@
+kernel: avx2+fma | threads(gt): 14 | compiler: g++ 15.2.0 | NDEBUG
+base 1000000 x 128, queries 10000, ground truth 10000 x 100
+exact top-100 for 10000 queries: 129.0 s on 14 threads
+top-10 identical in order: 9354 / 10000
+top-100 identical in order: 4446 / 10000
+top-10 same set: 9944 / 10000; differ only by ties: 56; differ otherwise: 0
+
+real	2m10.190s
+user	29m20.416s
+sys	0m6.222s
