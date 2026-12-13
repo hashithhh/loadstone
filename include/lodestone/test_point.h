@@ -13,9 +13,13 @@
 // so the kill test can list the points that exist.
 #pragma once
 
+// Unit tests can also install an in-process hook (e.g. to stall the writer at
+// a point and check that readers still run): SetHook(fn), SetHook(nullptr).
 #ifdef LODESTONE_TEST_POINTS
 namespace lodestone::testpoint {
 void Hit(const char* name);
+using Hook = void (*)(const char* name);
+void SetHook(Hook h);
 }
 #define LODESTONE_TEST_POINT(name) ::lodestone::testpoint::Hit(name)
 #else

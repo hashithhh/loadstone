@@ -16,6 +16,12 @@
 //     (a failed fsync is never retried; fsyncgate). Recovery on the next Open
 //     decides what survived.
 //   - Nothing is deleted until the MANIFEST that stops referencing it is durable.
+//
+// Threads (phase 2.1): one writer at a time (mu_ serialises Insert, Remove,
+// Checkpoint, Close); any number of readers (Search, Get, ForEachId, Size)
+// that never take mu_. Readers see the VectorTable as of the last LSN the
+// writer published, and it publishes an LSN only after its fsync returned.
+// See vector_table.h for the memory-ordering argument.
 #include "lodestone/store.h"
 
 #include <fcntl.h>
@@ -24,6 +30,7 @@
 
 #include <cerrno>
 #include <cmath>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
@@ -108,6 +115,8 @@ class StoreImpl final : public Store {
         opts_(opts),
         table_(opts.dim) {}
 
+  // Readers must have returned before the Store is destroyed (as for any
+  // object); Close() alone is safe while readers run.
   ~StoreImpl() override {
     std::lock_guard<std::mutex> lk(mu_);
     (void)CloseLocked();
@@ -123,6 +132,7 @@ class StoreImpl final : public Store {
   Status ForEachId(const std::function<void(uint64_t id)>& fn) const override;
   uint64_t Size() const override;
   Status Checkpoint() override;
+  Status Compact() override;
   Status Close() override;
 
  private:
@@ -141,6 +151,16 @@ class StoreImpl final : public Store {
     if (opts_.checkpoint_wal_bytes && wal_bytes_since_ckpt_ >= opts_.checkpoint_wal_bytes)
       (void)CheckpointLocked();
   }
+  // Runs after a confirmed write too. Memory only, cannot fail.
+  void MaybeCompactLocked() {
+    const double dead = static_cast<double>(table_.dead());
+    if (opts_.compact_dead_fraction > 0 && table_.dead() >= opts_.compact_min_dead &&
+        dead >= opts_.compact_dead_fraction * static_cast<double>(table_.rows())) {
+      LODESTONE_TEST_POINT("compact.before");
+      table_.Compact();
+      LODESTONE_TEST_POINT("compact.after");
+    }
+  }
   Status CloseLocked();
   // Records the first write-path failure; from then on writes return IOError.
   Status Fail(Status s) {
@@ -154,7 +174,7 @@ class StoreImpl final : public Store {
   const std::string dir_, wal_dir_, snap_dir_;
   const Options opts_;
 
-  mutable std::mutex mu_;
+  mutable std::mutex mu_;  // the writer's lock; readers never take it
   int lock_fd_ = -1;
   VectorTable table_;
   WalWriter wal_;
@@ -162,7 +182,7 @@ class StoreImpl final : public Store {
   uint64_t snapshot_lsn_ = 0;  // LSN of the snapshot the MANIFEST names (0 = none)
   bool dead_ = false;
   std::string dead_reason_;
-  bool closed_ = false;
+  std::atomic<bool> closed_{false};  // read by readers without mu_
   uint64_t wal_bytes_since_ckpt_ = 0;  // record bytes in the WAL after snapshot_lsn_
   bool pending_flush_ = false;  // only ever set by the ack_before_flush mutant
   std::vector<uint8_t> buf_;    // reused record buffer
@@ -238,12 +258,12 @@ Status StoreImpl::InitFresh(format::Manifest* m) {
 
 Status StoreImpl::Apply(const format::Record& rec) {
   if (rec.type == format::RecordType::kInsert) {
-    table_.Upsert(rec.id, rec.vec, rec.meta);
+    table_.Upsert(rec.lsn, rec.id, rec.vec, rec.meta);
     return Status::Ok();
   }
   // The writer never logs a delete of an absent id, so this is a bug or
   // damage that happens to carry a valid checksum.
-  if (!table_.Remove(rec.id))
+  if (!table_.Remove(rec.lsn, rec.id))
     return Status::Corruption("WAL LSN " + std::to_string(rec.lsn) + " deletes id " + std::to_string(rec.id) +
                               ", which is not present");
   return Status::Ok();
@@ -327,7 +347,7 @@ Status StoreImpl::Recover() {
                                [&](uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta) {
                                  if (table_.Contains(id))
                                    return Status::Corruption(path + ": id " + std::to_string(id) + " appears twice");
-                                 table_.Upsert(id, vec, meta);
+                                 table_.Upsert(m.snapshot_lsn, id, vec, meta);
                                  return Status::Ok();
                                });
     if (!s.ok()) return s;
@@ -353,7 +373,7 @@ Status StoreImpl::Recover() {
 // ---- write path --------------------------------------------------------------
 
 Status StoreImpl::WritableLocked() {
-  if (closed_) return Status::IOError("store is closed");
+  if (closed_.load(std::memory_order_relaxed)) return Status::IOError("store is closed");
   if (dead_) return Status::IOError("store stopped accepting writes after: " + dead_reason_);
   if (pending_flush_) {  // ack_before_flush mutant: flush the write it already acked
     pending_flush_ = false;
@@ -411,7 +431,8 @@ Status StoreImpl::Insert(uint64_t id, std::span<const float> vec, std::span<cons
   format::EncodeInsert(last_lsn_ + 1, id, vec, meta, buf_);
   s = LogLocked(buf_);
   if (!s.ok()) return s;
-  table_.Upsert(id, vec, meta);  // durable first, visible second
+  table_.Upsert(last_lsn_, id, vec, meta);  // durable first, visible second
+  MaybeCompactLocked();
   MaybeCheckpointLocked();
   return Status::Ok();
 }
@@ -424,7 +445,8 @@ Status StoreImpl::Remove(uint64_t id) {
   format::EncodeDelete(last_lsn_ + 1, id, buf_);
   s = LogLocked(buf_);
   if (!s.ok()) return s;
-  table_.Remove(id);
+  table_.Remove(last_lsn_, id);
+  MaybeCompactLocked();
   MaybeCheckpointLocked();
   return Status::Ok();
 }
@@ -455,10 +477,10 @@ Status StoreImpl::CheckpointLocked() {
   const uint64_t first_live = wal_.segment();
 
   std::vector<uint8_t> snap;
-  format::BeginSnapshot(opts_.dim, opts_.metric, ckpt, table_.size(), snap);
-  for (size_t slot = 0; slot < table_.rows(); ++slot)
-    if (table_.live(slot))
-      format::PutSnapshotEntry(table_.id(slot), {table_.vec(slot), opts_.dim}, table_.meta(slot), snap);
+  const Snapshot view = table_.Read();  // as of ckpt: the writer published everything up to it
+  format::BeginSnapshot(opts_.dim, opts_.metric, ckpt, view.size(), snap);
+  for (size_t slot = 0; slot < view.rows(); ++slot)
+    if (view.live(slot)) format::PutSnapshotEntry(view.id(slot), {view.vec(slot), opts_.dim}, view.meta(slot), snap);
   format::EndSnapshot(snap);
   s = io::WriteFileAtomic(snap_dir_, SnapshotName(ckpt), snap, "ckpt.after_snapshot_fsync",
                           "ckpt.after_snapshot_rename", nullptr);
@@ -492,6 +514,15 @@ Status StoreImpl::CheckpointLocked() {
   return Status::Ok();
 }
 
+// ---- compaction (2.2) -------------------------------------------------------
+
+Status StoreImpl::Compact() {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (closed_.load(std::memory_order_relaxed)) return Status::IOError("store is closed");
+  table_.Compact();
+  return Status::Ok();
+}
+
 // ---- reads -------------------------------------------------------------------
 
 Status StoreImpl::Search(std::span<const float> query, uint32_t k, const SearchParams& /*params*/,
@@ -501,40 +532,35 @@ Status StoreImpl::Search(std::span<const float> query, uint32_t k, const SearchP
     return Status::InvalidArgument("query has " + std::to_string(query.size()) + " floats, store dim is " +
                                    std::to_string(opts_.dim));
   if (!AllFinite(query)) return Status::InvalidArgument("query holds NaN or Inf");
-  std::lock_guard<std::mutex> lk(mu_);
-  if (closed_) return Status::IOError("store is closed");
-  *out = ExactTopK(table_, query, k, opts_.metric);
+  if (closed_.load(std::memory_order_acquire)) return Status::IOError("store is closed");
+  *out = ExactTopK(table_.Read(), query, k, opts_.metric);
   return Status::Ok();
 }
 
 Status StoreImpl::Get(uint64_t id, std::vector<float>* vec, std::vector<uint8_t>* meta) const {
-  std::lock_guard<std::mutex> lk(mu_);
-  if (closed_) return Status::IOError("store is closed");
-  return table_.Get(id, vec, meta) ? Status::Ok() : Status::NotFound("id " + std::to_string(id));
+  if (closed_.load(std::memory_order_acquire)) return Status::IOError("store is closed");
+  return table_.Read().Get(id, vec, meta) ? Status::Ok() : Status::NotFound("id " + std::to_string(id));
 }
 
 Status StoreImpl::ForEachId(const std::function<void(uint64_t id)>& fn) const {
-  std::vector<uint64_t> ids;
+  if (closed_.load(std::memory_order_acquire)) return Status::IOError("store is closed");
+  std::vector<uint64_t> ids;  // one snapshot, then call fn (which may call Get)
   {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (closed_) return Status::IOError("store is closed");
-    ids.reserve(table_.size());
-    for (size_t slot = 0; slot < table_.rows(); ++slot)
-      if (table_.live(slot)) ids.push_back(table_.id(slot));
+    const Snapshot view = table_.Read();
+    ids.reserve(view.size());
+    for (size_t slot = 0; slot < view.rows(); ++slot)
+      if (view.live(slot)) ids.push_back(view.id(slot));
   }
-  for (uint64_t id : ids) fn(id);  // unlocked, so fn may call Get
+  for (uint64_t id : ids) fn(id);
   return Status::Ok();
 }
 
-uint64_t StoreImpl::Size() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  return table_.size();
-}
+uint64_t StoreImpl::Size() const { return table_.Read().size(); }
 
 // ---- close -------------------------------------------------------------------
 
 Status StoreImpl::CloseLocked() {
-  if (closed_) return Status::Ok();
+  if (closed_.load(std::memory_order_relaxed)) return Status::Ok();
   Status s;
   if (pending_flush_ && !dead_) {
     pending_flush_ = false;
@@ -544,7 +570,7 @@ Status StoreImpl::CloseLocked() {
   wal_.Close();
   if (lock_fd_ >= 0) ::close(lock_fd_);  // releases the flock
   lock_fd_ = -1;
-  closed_ = true;
+  closed_.store(true, std::memory_order_release);
   return s;
 }
 
@@ -561,6 +587,8 @@ Status Store::Open(const std::string& dir, const Options& opts, std::unique_ptr<
   if (opts.dim == 0) return Status::InvalidArgument("dim must be > 0");
   if (opts.metric != Metric::kL2 && opts.metric != Metric::kInnerProduct)
     return Status::InvalidArgument("unknown metric");
+  if (!(opts.compact_dead_fraction >= 0 && opts.compact_dead_fraction <= 1))
+    return Status::InvalidArgument("compact_dead_fraction must be in [0, 1]");
   if (opts.wal_segment_bytes <= format::kSegmentHeaderSize)
     return Status::InvalidArgument("wal_segment_bytes must exceed the segment header");
   auto st = std::make_unique<StoreImpl>(dir, opts);

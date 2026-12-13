@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <string>
@@ -40,9 +41,14 @@ Config& Cfg() {
   return c;
 }
 
+std::atomic<Hook> g_hook{nullptr};
+
 }  // namespace
 
+void SetHook(Hook h) { g_hook.store(h, std::memory_order_release); }
+
 void Hit(const char* name) {
+  if (Hook h = g_hook.load(std::memory_order_acquire)) h(name);  // outside the lock: it may block
   Config& c = Cfg();
   std::lock_guard<std::mutex> lk(c.mu);
   if (c.log && c.logged.insert(name).second) {

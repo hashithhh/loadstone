@@ -67,6 +67,11 @@ struct Options {
   // Checkpoint automatically once this many WAL bytes were written since the
   // last snapshot (0 = only on Checkpoint()). Bounds recovery time; ADR-011.
   uint64_t checkpoint_wal_bytes = 64ull << 20;
+  // Compact the in-memory table automatically once dead slots (deleted or
+  // replaced entries) are at least this fraction of all slots, and at least
+  // compact_min_dead of them (0 = only on Compact()). Provisional; ADR-014.
+  double compact_dead_fraction = 0.5;
+  uint64_t compact_min_dead = 4096;
 };
 
 struct SearchParams {
@@ -81,6 +86,13 @@ struct Hit {
 
 // ---------------------------------------------------------------------------
 // Store
+//
+// Threads: Insert, Remove, Checkpoint, Compact and Close may be called from any
+// thread; they are serialised internally (one writer at a time). Search, Get,
+// ForEachId and Size may run concurrently with them and with each other, and
+// never wait for a writer: each call reads the store as of one published LSN,
+// and an LSN is published only after its write is durable. The Store must not
+// be destroyed while a call is running.
 // ---------------------------------------------------------------------------
 class Store {
  public:
@@ -112,6 +124,12 @@ class Store {
   virtual uint64_t Size() const = 0;  // live entries
 
   virtual Status Checkpoint() = 0;
+
+  // Rebuilds the in-memory table without dead slots (deleted or replaced
+  // entries) and publishes it; readers on the old table finish undisturbed and
+  // the old memory is freed when the last of them returns. In memory only: the
+  // files are compacted by Checkpoint(), whose snapshot holds live entries only.
+  virtual Status Compact() = 0;
   virtual Status Close() = 0;
 
  protected:
