@@ -21,6 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -134,6 +135,22 @@ bool ReadLine(int fd, std::string& buf, std::string& line, std::chrono::steady_c
   }
 }
 
+// Reads the next ack line, consuming reader reports on the way (phase 2.3):
+// "R <n>" updates *reads, "X <what>" is a torn read and goes into *torn.
+bool ReadAck(int fd, std::string& buf, std::string& line, std::chrono::steady_clock::time_point deadline,
+             bool* timed_out, uint64_t* reads, std::vector<std::string>* torn) {
+  for (;;) {
+    if (!ReadLine(fd, buf, line, deadline, timed_out)) return false;
+    if (!line.empty() && line[0] == 'R') {
+      *reads = std::max<uint64_t>(*reads, std::strtoull(line.c_str() + 2, nullptr, 10));
+    } else if (!line.empty() && line[0] == 'X') {
+      torn->push_back("TORN READ: " + line.substr(2));
+    } else {
+      return true;
+    }
+  }
+}
+
 bool WriteAll(int fd, const std::string& s) {
   size_t off = 0;
   while (off < s.size()) {
@@ -179,13 +196,13 @@ int main(int argc, char** argv) {
   }
 
   std::ofstream csv(a.out);
-  csv << "trial,stratum,ops_acked,in_flight,killed_by,recovery_ms,dir_bytes,live,failures\n";
+  csv << "trial,stratum,ops_acked,in_flight,killed_by,recovery_ms,dir_bytes,live,reads_checked,failures\n";
 
   std::unordered_map<uint64_t, State> ledger;
   std::vector<uint64_t> present_ids;  // candidates for deletes (may hold stale ids; filtered on use)
   uint64_t next_id = 1;
   int failed_trials = 0;
-  uint64_t total_acks = 0;
+  uint64_t total_acks = 0, total_reads = 0;
 
   for (int t = 0; t < a.trials; ++t) {
     // ---- choose the kill ----------------------------------------------------
@@ -216,6 +233,7 @@ int main(int argc, char** argv) {
     char flight_op = 0;
     std::string killed_by = "harness";
     std::vector<std::string> errors;
+    uint64_t reads = 0;  // reads the killee's reader threads checked (D3)
 
     for (;;) {
       // pick an op
@@ -251,7 +269,7 @@ int main(int argc, char** argv) {
         break;
       }
       bool timed_out = false;
-      if (!ReadLine(c.from, rbuf, line, deadline, &timed_out)) {
+      if (!ReadAck(c.from, rbuf, line, deadline, &timed_out, &reads, &errors)) {
         if (!timed_out) killed_by = "self";
         break;
       }
@@ -279,6 +297,7 @@ int main(int argc, char** argv) {
     else if (killed_by == "self") errors.push_back("killee exited on its own, status " + std::to_string(st));
     if (!kill_at.empty() && killed_by != "test_point") stratum += "(missed)";
     total_acks += acked;
+    total_reads += reads;
 
     // ---- power loss: drop everything that was not fsynced -------------------
     if (!a.lazyfs_fifo.empty()) {
@@ -375,7 +394,7 @@ int main(int argc, char** argv) {
     if (!errors.empty()) ++failed_trials;
     csv << t << ',' << stratum << ',' << acked << ','
         << (in_flight ? std::string(1, flight_op) + std::to_string(flight_id) : "-") << ',' << killed_by << ','
-        << recovery_ms << ',' << DirBytes(a.dir) << ',' << live.size() << ',' << errors.size() << '\n';
+        << recovery_ms << ',' << DirBytes(a.dir) << ',' << live.size() << ',' << reads << ',' << errors.size() << '\n';
     csv.flush();
     std::printf("trial %3d  %-36s acked=%-6llu live=%-7zu recovery=%.2fms  %s\n", t, stratum.c_str(),
                 static_cast<unsigned long long>(acked), live.size(), recovery_ms,
@@ -388,6 +407,9 @@ int main(int argc, char** argv) {
   std::printf("\n%d/%d trials failed, %llu confirmed ops checked. Seed %llu. Results: %s\n", failed_trials,
               a.trials, static_cast<unsigned long long>(total_acks), static_cast<unsigned long long>(a.seed),
               a.out.c_str());
+  if (total_reads)
+    std::printf("Concurrent reads checked during writes (D3): %llu; any torn read fails its trial.\n",
+                static_cast<unsigned long long>(total_reads));
   if (failed_trials == 0)
     std::printf("0 failures in %d trials bounds the per-trial failure rate below %.1f%% at 95%% confidence.\n",
                 a.trials, 300.0 / a.trials);
