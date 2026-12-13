@@ -30,8 +30,19 @@ the baselines it is measured against.
 Full numbers, per-stratum counts and the platform:
 [docs/measurements/d1-d2-2026-12-13.md](docs/measurements/d1-d2-2026-12-13.md).
 
-> **Status:** phase 1 (storage, WAL, crash recovery, exact search) done.
-> Next: concurrent readers (phase 2), then HNSW (phase 3). Expect Lodestone to
+## Concurrent reads (D3)
+
+One writer, many readers that never take the writer's lock. Each read sees the
+store exactly as of one durable LSN. In the kill test, 4 reader threads
+re-checked **7.5 million reads** against the expected bytes while the store was
+killed (100 SIGKILL and 100 power-loss trials): **0 torn reads**. A broken build
+that publishes a vector before writing it passes those value checks but fails
+under ThreadSanitizer (8/10 trials), so CI runs both. Details:
+[docs/measurements/d3-2026-12-13.md](docs/measurements/d3-2026-12-13.md).
+
+> **Status:** phase 1 (storage, WAL, crash recovery, exact search) and phase 2
+> (concurrent readers, compaction, background checkpoint) done. Next: HNSW
+> (phase 3). Expect Lodestone to
 > be slower than hnswlib and FAISS; it will never claim otherwise.
 
 ## Build and test
