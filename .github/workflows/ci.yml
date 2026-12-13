@@ -18,7 +18,7 @@ jobs:
     env:
       CXX: ${{ matrix.cxx }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }}
@@ -28,7 +28,7 @@ jobs:
     # SIGKILL mode only; LazyFS power loss (1.6a) needs FUSE and runs locally.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
       - name: kill test (skipped until Store::Open is implemented)
         run: |
@@ -37,7 +37,7 @@ jobs:
             echo "Store not implemented yet; skipping"; exit 0
           fi
           scripts/killtest.sh 100 "${{ github.run_number }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: killtest-runs
