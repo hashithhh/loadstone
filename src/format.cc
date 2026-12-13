@@ -215,4 +215,65 @@ Status DecodeSnapshot(std::span<const uint8_t> file, const std::string& what, ui
   return Status::Ok();
 }
 
+
+// ---- HNSW index file ---------------------------------------------------------
+
+std::vector<uint8_t> EncodeIndex(uint32_t dim, Metric metric, uint64_t lsn, const GraphImage& g) {
+  std::vector<uint8_t> b;
+  b.reserve(kFileHeaderSize + 48 + g.size() + (g.l0.size() + g.upper.size()) * 4 + 4);
+  PutFileHeader(b, {FileKind::kHnswIndex, dim, metric});
+  PutU64(b, lsn);
+  PutU64(b, g.size());
+  PutU32(b, g.m);
+  PutU32(b, g.m0);
+  PutU32(b, g.ef_construction);
+  PutU32(b, g.entry);
+  PutU32(b, static_cast<uint32_t>(g.max_level));
+  PutBytes(b, g.level.data(), g.level.size());
+  PutBytes(b, g.l0.data(), g.l0.size() * sizeof(uint32_t));
+  PutU64(b, g.upper.size());
+  PutBytes(b, g.upper.data(), g.upper.size() * sizeof(uint32_t));
+  PutU32(b, crc32c::Value(b.data(), b.size()));
+  return b;
+}
+
+Status DecodeIndex(std::span<const uint8_t> file, const std::string& what, uint32_t dim, Metric metric,
+                   uint64_t* lsn, GraphImage* g) {
+  if (file.size() < kFileHeaderSize + 36 + 8 + 4) return Status::Corruption(what + ": truncated");
+  const size_t body = file.size() - 4;
+  if (crc32c::Value(file.data(), body) != LoadU32(file.data() + body))
+    return Status::Corruption(what + ": checksum mismatch");
+  FileHeader h;
+  Status s = ParseFileHeader(file, FileKind::kHnswIndex, what, &h);
+  if (!s.ok()) return s;
+  if (h.dim != dim || h.metric != metric) return Status::Corruption(what + ": dim/metric differ from the store");
+  Reader r(file.subspan(kFileHeaderSize, body - kFileHeaderSize));
+  *lsn = r.U64();
+  const uint64_t n = r.U64();
+  g->m = r.U32();
+  g->m0 = r.U32();
+  g->ef_construction = r.U32();
+  g->entry = r.U32();
+  g->max_level = static_cast<int32_t>(r.U32());
+  if (!r.ok() || g->m == 0 || g->m0 == 0 || n >= UINT32_MAX || n > r.remaining())
+    return Status::Corruption(what + ": bad header");
+  const uint8_t* lv = r.Bytes(n);
+  const size_t l0_words = n * (1 + size_t{g->m0});
+  if (!lv || l0_words > r.remaining() / 4) return Status::Corruption(what + ": layer-0 lists run past the end");
+  const uint8_t* l0 = r.Bytes(l0_words * 4);
+  const uint64_t uw = r.U64();
+  if (!r.ok() || uw > r.remaining() / 4) return Status::Corruption(what + ": upper lists run past the end");
+  const uint8_t* up = r.Bytes(uw * 4);
+  if (!r.ok() || r.remaining() != 0) return Status::Corruption(what + ": trailing bytes");
+  g->level.assign(lv, lv + n);
+  g->l0.resize(l0_words);
+  std::memcpy(g->l0.data(), l0, l0_words * 4);
+  g->upper_off.assign(n + 1, 0);
+  for (size_t i = 0; i < n; ++i) g->upper_off[i + 1] = g->upper_off[i] + size_t{g->level[i]} * (1 + g->m);
+  if (g->upper_off[n] != uw) return Status::Corruption(what + ": upper lists do not match the levels");
+  g->upper.resize(uw);
+  std::memcpy(g->upper.data(), up, uw * 4);
+  return Status::Ok();
+}
+
 }  // namespace lodestone::format

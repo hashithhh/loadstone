@@ -293,8 +293,8 @@ StressResult RunStress(const StressConfig& cfg, Violations* bad) {
           for (auto& h : out) ids.push_back(h.id);
           std::sort(ids.begin(), ids.end());
           if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) bad->Add("duplicate id in top-10");
-        } else if (what == 4) {  // everything, via Search
-          if (!st->Search(q, kMaxLive + 16, {}, &out).ok()) bad->Add("search failed");
+        } else if (what == 4) {  // everything, via the exact scan (HNSW need not reach every node)
+          if (!st->Search(q, kMaxLive + 16, {.ef = 64, .exact = true}, &out).ok()) bad->Add("search failed");
           check_hits(q, out);
           std::vector<uint64_t> ids;
           for (auto& h : out) ids.push_back(h.id);

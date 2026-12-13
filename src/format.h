@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "graph_image.h"
 #include "lodestone/store.h"
 
 namespace lodestone::format {
@@ -21,7 +22,7 @@ static_assert(std::endian::native == std::endian::little,
 
 inline constexpr uint8_t kFormatVersion = 1;
 
-enum class FileKind : uint8_t { kWalSegment = 1, kManifest = 2, kSnapshot = 3 };
+enum class FileKind : uint8_t { kWalSegment = 1, kManifest = 2, kSnapshot = 3, kHnswIndex = 4 };
 
 // ---- byte helpers ------------------------------------------------------------
 inline void PutU8(std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); }
@@ -184,5 +185,24 @@ void EndSnapshot(std::vector<uint8_t>& out);
 using SnapshotEntryFn = std::function<Status(uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta)>;
 Status DecodeSnapshot(std::span<const uint8_t> file, const std::string& what, uint32_t dim, Metric metric,
                       uint64_t lsn, const SnapshotEntryFn& fn);
+
+
+// ---- HNSW index file: index/<lsn>.hnsw (phase 3.3) ----------------------------
+// Derived data: always rebuildable from the snapshot. Written like a snapshot
+// (temp, fsync, rename, fsync dir) before the MANIFEST that names that
+// snapshot; recovery uses it only if its LSN and node count match the snapshot
+// and its parameters match the options, else rebuilds (ADR-017).
+//   [0,16)  file header (kind 4)
+//   u64 lsn           the snapshot LSN this graph is over
+//   u64 nodes         = live entries in that snapshot; node i = snapshot entry i
+//   u32 m, u32 m0, u32 ef_construction
+//   u32 entry, i32 max_level (-1 = empty)
+//   u8[nodes]         level of each node
+//   u32[nodes * (1 + m0)]  layer-0 lists: count, then m0 slots
+//   u64 upper_words, u32[upper_words]  layers 1..level per node, [count, m slots] each
+//   u32 crc32c over every byte before it
+std::vector<uint8_t> EncodeIndex(uint32_t dim, Metric metric, uint64_t lsn, const GraphImage& g);
+Status DecodeIndex(std::span<const uint8_t> file, const std::string& what, uint32_t dim, Metric metric,
+                   uint64_t* lsn, GraphImage* g);
 
 }  // namespace lodestone::format

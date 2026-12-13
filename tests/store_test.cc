@@ -264,6 +264,9 @@ TEST_F(StoreTest, SearchMatchesBruteForceAndSkipsDeleted) {
   want.resize(10);
 
   std::vector<Hit> got;
+  ASSERT_TRUE(st->Search(q, 10, {.ef = 64, .exact = true}, &got).ok());
+  EXPECT_EQ(got, want);
+  // 133 live vectors and ef = 64: HNSW should find the same ten here.
   ASSERT_TRUE(st->Search(q, 10, {}, &got).ok());
   EXPECT_EQ(got, want);
 

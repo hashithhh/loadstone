@@ -8,6 +8,8 @@
 //   MANIFEST          {dim, metric, snapshot_lsn, first_live_segment}, replaced atomically
 //   wal/NNNNNN.log    WAL segments; each header names the LSN its first record must carry
 //   snap/<lsn>.vec    snapshot of the VectorTable at <lsn>
+//   index/<lsn>.hnsw  HNSW graph over that snapshot (phase 3.3). Derived and
+//                     optional: used only if it matches, else rebuilt (ADR-017)
 //
 // Invariants:
 //   - Insert/Remove return OK only after the fdatasync covering their record
@@ -28,7 +30,9 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <atomic>
 #include <cstdio>
@@ -67,6 +71,16 @@ std::string SnapshotName(uint64_t lsn) {
   char buf[40];
   std::snprintf(buf, sizeof buf, "%020llu.vec", static_cast<unsigned long long>(lsn));
   return buf;
+}
+
+std::string IndexName(uint64_t lsn) {
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "%020llu.hnsw", static_cast<unsigned long long>(lsn));
+  return buf;
+}
+
+double MsSince(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 bool AllDigits(const std::string& s) {
@@ -115,8 +129,10 @@ class StoreImpl final : public Store {
       : dir_(std::move(dir)),
         wal_dir_(io::Join(dir_, "wal")),
         snap_dir_(io::Join(dir_, "snap")),
+        index_dir_(io::Join(dir_, "index")),
         opts_(opts),
-        table_(opts.dim) {}
+        table_(opts.dim, opts.metric,
+               HnswParams{opts.hnsw_m, opts.hnsw_ef_construction, opts.hnsw_seed, /*heuristic=*/true}) {}
 
   // Readers must have returned before the Store is destroyed (as for any
   // object); Close() alone is safe while readers run.
@@ -135,6 +151,7 @@ class StoreImpl final : public Store {
   Status Get(uint64_t id, std::vector<float>* vec, std::vector<uint8_t>* meta) const override;
   Status ForEachId(const std::function<void(uint64_t id)>& fn) const override;
   uint64_t Size() const override;
+  IndexStats OpenIndexStats() const override { return index_stats_; }
   Status Checkpoint() override;
   Status Compact() override;
   Status Close() override;
@@ -144,6 +161,8 @@ class StoreImpl final : public Store {
   Status TakeLock();
   Status InitFresh(format::Manifest* m);
   Status Apply(const format::Record& rec);
+  // Recovery step 4b: load index/<snapshot_lsn>.hnsw if it fits, else rebuild.
+  void OpenIndex(uint64_t snapshot_lsn);
 
   Status WritableLocked();
   Status LogLocked(const std::vector<uint8_t>& record);
@@ -192,7 +211,7 @@ class StoreImpl final : public Store {
     return s.code() == Status::Code::kIOError ? s : Status::IOError(s.ToString());
   }
 
-  const std::string dir_, wal_dir_, snap_dir_;
+  const std::string dir_, wal_dir_, snap_dir_, index_dir_;
   const Options opts_;
 
   mutable std::mutex mu_;  // the writer's lock; readers never take it
@@ -207,6 +226,7 @@ class StoreImpl final : public Store {
   uint64_t wal_bytes_since_ckpt_ = 0;  // record bytes in the WAL after snapshot_lsn_
   bool pending_flush_ = false;  // only ever set by the ack_before_flush mutant
   std::vector<uint8_t> buf_;    // reused record buffer
+  IndexStats index_stats_;      // written once, in Recover()
 
   // Background checkpoints (2.2b). Lock order: ckpt_mu_, then mu_.
   std::mutex ckpt_mu_;                // one checkpoint at a time (thread or Checkpoint())
@@ -233,7 +253,7 @@ Status StoreImpl::CreateDirs() {
     return Status::InvalidArgument(dir_ + " is not a directory");
   }
   bool created = false;
-  for (const auto& sub : {wal_dir_, snap_dir_}) {
+  for (const auto& sub : {wal_dir_, snap_dir_, index_dir_}) {
     if (fs::exists(sub, ec)) continue;
     fs::create_directory(sub, ec);
     if (ec) return Status::IOError("mkdir " + sub + ": " + ec.message());
@@ -303,7 +323,7 @@ Status StoreImpl::Recover() {
   if (!s.ok()) return s;
   s = TakeLock();
   if (!s.ok()) return s;
-  for (const auto& d : {dir_, wal_dir_, snap_dir_}) {
+  for (const auto& d : {dir_, wal_dir_, snap_dir_, index_dir_}) {
     s = RemoveTempFiles(d);
     if (!s.ok()) return s;
   }
@@ -352,9 +372,19 @@ Status StoreImpl::Recover() {
     if (!s.ok()) return s;
     removed = true;
   }
+  std::vector<uint64_t> indexes;
+  s = ListNumbered(index_dir_, ".hnsw", &indexes);
+  if (!s.ok()) return s;
+  for (uint64_t lsn : indexes) {
+    if (lsn == m.snapshot_lsn && table_.has_graph()) continue;
+    s = io::RemoveFile(io::Join(index_dir_, IndexName(lsn)));
+    if (!s.ok()) return s;
+    removed = true;
+  }
   if (removed) {
     s = io::SyncDir(wal_dir_);
     if (s.ok()) s = io::SyncDir(snap_dir_);
+    if (s.ok()) s = io::SyncDir(index_dir_);
     if (!s.ok()) return s;
   }
 
@@ -376,19 +406,22 @@ Status StoreImpl::Recover() {
                                [&](uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta) {
                                  if (table_.Contains(id))
                                    return Status::Corruption(path + ": id " + std::to_string(id) + " appears twice");
-                                 table_.Upsert(m.snapshot_lsn, id, vec, meta);
+                                 table_.Upsert(m.snapshot_lsn, id, vec, meta, /*index=*/false);
                                  return Status::Ok();
                                });
     if (!s.ok()) return s;
     std::vector<uint8_t>().swap(bytes);
   }
+  OpenIndex(m.snapshot_lsn);
 
   // 5. Replay the WAL after the snapshot; cut a torn tail.
   ReplayResult rr;
+  const uint64_t indexed_before = table_.Read().graph() ? table_.Read().graph()->size() : 0;
   s = ReplayWal(wal_dir_, live, opts_.dim, opts_.metric, m.snapshot_lsn + 1,
                 [this](const format::Record& rec) { return Apply(rec); }, &rr);
   if (!s.ok()) return s;
   last_lsn_ = rr.last_lsn;
+  if (table_.Read().graph()) index_stats_.nodes_replayed = table_.Read().graph()->size() - indexed_before;
   table_.PublishLsn(last_lsn_);  // readers and the checkpoint view start at the recovered LSN
   for (uint64_t n : live) {
     std::error_code ec;
@@ -401,6 +434,45 @@ Status StoreImpl::Recover() {
   if (!s.ok()) return s;
   ckpt_thread_ = std::thread([this] { CheckpointThread(); });
   return Status::Ok();
+}
+
+// The index file is derived data: anything wrong with it means "rebuild", never
+// "refuse to start" (contrast ADR-008 for the WAL). ADR-017.
+void StoreImpl::OpenIndex(uint64_t snapshot_lsn) {
+  if (!table_.has_graph()) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (snapshot_lsn > 0 && table_.rows() > 0) {
+    const std::string path = io::Join(index_dir_, IndexName(snapshot_lsn));
+    std::vector<uint8_t> bytes;
+    Status s = io::ReadFile(path, &bytes);
+    if (s.ok()) {
+      uint64_t lsn = 0;
+      GraphImage img;
+      s = format::DecodeIndex(bytes, path, opts_.dim, opts_.metric, &lsn, &img);
+      std::vector<uint8_t>().swap(bytes);
+      if (!s.ok()) {
+        index_stats_.rejected = s.ToString();
+      } else if (lsn != snapshot_lsn) {
+        index_stats_.rejected = path + ": holds LSN " + std::to_string(lsn);
+      } else if (img.m != opts_.hnsw_m || img.ef_construction != opts_.hnsw_ef_construction) {
+        index_stats_.rejected = path + ": built with M " + std::to_string(img.m) + ", ef_construction " +
+                                std::to_string(img.ef_construction) + "; options differ";
+      } else if (!table_.LoadGraph(img)) {
+        index_stats_.rejected = path + ": does not match the snapshot (" + std::to_string(img.size()) +
+                                " nodes, snapshot has " + std::to_string(table_.rows()) + ") or is inconsistent";
+      } else {
+        index_stats_.loaded_from_file = true;
+        index_stats_.load_ms = MsSince(t0);
+        return;
+      }
+    } else if (s.code() != Status::Code::kNotFound) {
+      index_stats_.rejected = s.ToString();
+    }
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  index_stats_.nodes_rebuilt = table_.unindexed();
+  table_.IndexRemaining();
+  index_stats_.rebuild_ms = MsSince(t1);
 }
 
 // ---- write path --------------------------------------------------------------
@@ -535,11 +607,25 @@ Status StoreImpl::RunCheckpoint() {
   for (size_t slot = 0; slot < view->rows(); ++slot)
     if (view->live(slot)) format::PutSnapshotEntry(view->id(slot), {view->vec(slot), opts_.dim}, view->meta(slot), snap);
   format::EndSnapshot(snap);
+  // The graph over the same live entries, numbered as the snapshot numbers
+  // them. Built from the pinned view while the writer keeps inserting.
+  std::vector<uint8_t> index;
+  if (view->graph()) {
+    index = format::EncodeIndex(opts_.dim, opts_.metric, ckpt, VectorTable::GraphImageOf(*view));
+    LODESTONE_TEST_POINT("ckpt.after_index_build");
+  }
   view.reset();  // unpin: a table compacted meanwhile can be freed
   Status s = io::WriteFileAtomic(snap_dir_, SnapshotName(ckpt), snap, "ckpt.after_snapshot_fsync",
                                  "ckpt.after_snapshot_rename", nullptr);
   if (!s.ok()) return fail(s);
   std::vector<uint8_t>().swap(snap);
+  if (!index.empty()) {
+    // Before the MANIFEST: once the MANIFEST names this snapshot, its index is
+    // already in place. A crash before this rename just means a rebuild.
+    s = io::WriteFileAtomic(index_dir_, IndexName(ckpt), index, nullptr, "ckpt.after_index_rename", nullptr);
+    if (!s.ok()) return fail(s);
+    std::vector<uint8_t>().swap(index);
+  }
 
   const format::Manifest m{opts_.dim, opts_.metric, ckpt, first_live};
   s = io::WriteFileAtomic(dir_, kManifest, format::EncodeManifest(m), nullptr, "ckpt.after_manifest_rename",
@@ -561,9 +647,15 @@ Status StoreImpl::RunCheckpoint() {
   if (old_snapshot > 0) {
     s = io::RemoveFile(io::Join(snap_dir_, SnapshotName(old_snapshot)));
     if (!s.ok()) return fail(s);
+    std::error_code ec;
+    if (fs::exists(io::Join(index_dir_, IndexName(old_snapshot)), ec)) {
+      s = io::RemoveFile(io::Join(index_dir_, IndexName(old_snapshot)));
+      if (!s.ok()) return fail(s);
+    }
   }
   s = io::SyncDir(wal_dir_);
   if (s.ok()) s = io::SyncDir(snap_dir_);
+  if (s.ok()) s = io::SyncDir(index_dir_);
   if (!s.ok()) return fail(s);
   LODESTONE_TEST_POINT("ckpt.after_wal_delete");
   return Status::Ok();
@@ -602,7 +694,7 @@ Status StoreImpl::Compact() {
 
 // ---- reads -------------------------------------------------------------------
 
-Status StoreImpl::Search(std::span<const float> query, uint32_t k, const SearchParams& /*params*/,
+Status StoreImpl::Search(std::span<const float> query, uint32_t k, const SearchParams& params,
                          std::vector<Hit>* out) const {
   if (!out) return Status::InvalidArgument("out is null");
   if (query.size() != opts_.dim)
@@ -610,7 +702,13 @@ Status StoreImpl::Search(std::span<const float> query, uint32_t k, const SearchP
                                    std::to_string(opts_.dim));
   if (!AllFinite(query)) return Status::InvalidArgument("query holds NaN or Inf");
   if (closed_.load(std::memory_order_acquire)) return Status::IOError("store is closed");
-  *out = ExactTopK(table_.Read(), query, k, opts_.metric);
+  const Snapshot view = table_.Read();
+  const HnswGraph* g = view.graph();
+  if (params.exact || !g) {
+    *out = ExactTopK(view, query, k, opts_.metric);
+    return Status::Ok();
+  }
+  *out = HnswTopK(view, query, k, params.ef);  // snapshot semantics as for the exact scan
   return Status::Ok();
 }
 
@@ -668,6 +766,9 @@ Status Store::Open(const std::string& dir, const Options& opts, std::unique_ptr<
     return Status::InvalidArgument("unknown metric");
   if (!(opts.compact_dead_fraction >= 0 && opts.compact_dead_fraction <= 1))
     return Status::InvalidArgument("compact_dead_fraction must be in [0, 1]");
+  if (opts.hnsw_m == 1 || opts.hnsw_m > 1024) return Status::InvalidArgument("hnsw_m must be 0 (off) or 2..1024");
+  if (opts.hnsw_m && opts.hnsw_ef_construction == 0)
+    return Status::InvalidArgument("hnsw_ef_construction must be > 0");
   if (opts.wal_segment_bytes <= format::kSegmentHeaderSize)
     return Status::InvalidArgument("wal_segment_bytes must exceed the segment header");
   auto st = std::make_unique<StoreImpl>(dir, opts);
