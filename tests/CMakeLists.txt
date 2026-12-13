@@ -13,6 +13,7 @@ add_executable(lodestone_tests
   crc32c_test.cc
   exact_index_test.cc
   recovery_test.cc
+  store_test.cc
 )
 target_link_libraries(lodestone_tests PRIVATE lodestone GTest::gtest_main)
 target_include_directories(lodestone_tests PRIVATE ${CMAKE_SOURCE_DIR}/tools/common)

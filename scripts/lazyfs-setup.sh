@@ -15,6 +15,8 @@ if [[ ! -d "$DEST/.git" ]]; then
 fi
 git -C "$DEST" fetch -q origin && git -C "$DEST" checkout -q "$REF"
 echo "LazyFS at $(git -C "$DEST" rev-parse --short HEAD)"
+# LazyFS's toml dependency declares cmake_minimum_required < 3.5, which CMake 4 rejects.
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 (cd "$DEST/libs/libpcache" && ./build.sh)
 (cd "$DEST/lazyfs" && ./build.sh)
 echo "built: $DEST/lazyfs/build/lazyfs"

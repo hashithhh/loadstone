@@ -1,8 +1,8 @@
 // Public API of the Lodestone store.
 //
 // Ownership: the declarations in this header are the contract shared by the
-// test harness, the kill test and the benchmarks. The implementation
-// is in src/store.cc (WAL, recovery, checkpoint, VectorTable).
+// test harness, the kill test and the benchmarks. The implementation lives in
+// src/ (store.cc, wal.cc, format.cc, io.cc, vector_table.h).
 #pragma once
 
 #include <cstdint>

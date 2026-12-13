@@ -1,9 +1,40 @@
-// Store implementation: WAL, recovery, checkpoint, VectorTable.
+// Store: open/recovery, the durable write path, checkpoint.
 //
-// Stub, so the build links.
 // Design: Obsidian "Lodestone - Architecture" -> On-disk format, WAL and
-// recovery protocol. Test points: include "lodestone/test_point.h".
+// recovery protocol. Formats: src/format.h. Decisions: docs/adr/008, 010.
+//
+// Data dir:
+//   LOCK              flock(): one Store per directory
+//   MANIFEST          {dim, metric, snapshot_lsn, first_live_segment}, replaced atomically
+//   wal/NNNNNN.log    WAL segments; each header names the LSN its first record must carry
+//   snap/<lsn>.vec    snapshot of the VectorTable at <lsn>
+//
+// Invariants:
+//   - Insert/Remove return OK only after the fdatasync covering their record
+//     returned success. Durable first, visible second.
+//   - After any I/O error on a write path the store accepts no more writes
+//     (a failed fsync is never retried; fsyncgate). Recovery on the next Open
+//     decides what survived.
+//   - Nothing is deleted until the MANIFEST that stops referencing it is durable.
 #include "lodestone/store.h"
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <mutex>
+
+#include "format.h"
+#include "io.h"
+#include "lodestone/exact_index.h"
+#include "lodestone/mutants.h"
+#include "lodestone/test_point.h"
+#include "vector_table.h"
+#include "wal.h"
 
 namespace lodestone {
 
@@ -15,11 +46,507 @@ std::string Status::ToString() const {
   return s;
 }
 
-// ---- implementation starts here ---------------------------------------------
+namespace {
 
-Status Store::Open(const std::string& /*dir*/, const Options& /*opts*/,
-                   std::unique_ptr<Store>* /*out*/) {
-  return Status::NotImplemented("Store::Open");
+namespace fs = std::filesystem;
+
+constexpr const char* kManifest = "MANIFEST";
+constexpr const char* kLock = "LOCK";
+
+std::string SnapshotName(uint64_t lsn) {
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "%020llu.vec", static_cast<unsigned long long>(lsn));
+  return buf;
+}
+
+bool AllDigits(const std::string& s) {
+  if (s.empty() || s.size() > 20) return false;
+  for (char c : s)
+    if (c < '0' || c > '9') return false;
+  return true;
+}
+
+// Files in `dir` with extension `ext` and an all-digit stem, as numbers.
+Status ListNumbered(const std::string& dir, const char* ext, std::vector<uint64_t>* out) {
+  out->clear();
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    const fs::path& p = it->path();
+    if (p.extension() == ext && AllDigits(p.stem().string())) out->push_back(std::stoull(p.stem().string()));
+  }
+  if (ec) return Status::IOError("list " + dir + ": " + ec.message());
+  return Status::Ok();
+}
+
+// Leftovers of an interrupted WriteFileAtomic. They were never renamed into
+// place, so nothing refers to them.
+Status RemoveTempFiles(const std::string& dir) {
+  std::error_code ec;
+  std::vector<std::string> doomed;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    if (it->path().extension() == ".tmp") doomed.push_back(it->path().string());
+  if (ec) return Status::IOError("list " + dir + ": " + ec.message());
+  for (const auto& p : doomed) {
+    Status s = io::RemoveFile(p);
+    if (!s.ok()) return s;
+  }
+  return Status::Ok();
+}
+
+bool AllFinite(std::span<const float> v) {
+  for (float f : v)
+    if (!std::isfinite(f)) return false;
+  return true;
+}
+
+class StoreImpl final : public Store {
+ public:
+  StoreImpl(std::string dir, const Options& opts)
+      : dir_(std::move(dir)),
+        wal_dir_(io::Join(dir_, "wal")),
+        snap_dir_(io::Join(dir_, "snap")),
+        opts_(opts),
+        table_(opts.dim) {}
+
+  ~StoreImpl() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    (void)CloseLocked();
+  }
+
+  Status Recover();
+
+  Status Insert(uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta) override;
+  Status Remove(uint64_t id) override;
+  Status Search(std::span<const float> query, uint32_t k, const SearchParams& params,
+                std::vector<Hit>* out) const override;
+  Status Get(uint64_t id, std::vector<float>* vec, std::vector<uint8_t>* meta) const override;
+  Status ForEachId(const std::function<void(uint64_t id)>& fn) const override;
+  uint64_t Size() const override;
+  Status Checkpoint() override;
+  Status Close() override;
+
+ private:
+  Status CreateDirs();
+  Status TakeLock();
+  Status InitFresh(format::Manifest* m);
+  Status Apply(const format::Record& rec);
+
+  Status WritableLocked();
+  Status LogLocked(const std::vector<uint8_t>& record);
+  Status RollLocked(uint64_t base_lsn);
+  Status CloseLocked();
+  // Records the first write-path failure; from then on writes return IOError.
+  Status Fail(Status s) {
+    if (!dead_) {
+      dead_ = true;
+      dead_reason_ = s.ToString();
+    }
+    return s.code() == Status::Code::kIOError ? s : Status::IOError(s.ToString());
+  }
+
+  const std::string dir_, wal_dir_, snap_dir_;
+  const Options opts_;
+
+  mutable std::mutex mu_;
+  int lock_fd_ = -1;
+  VectorTable table_;
+  WalWriter wal_;
+  uint64_t last_lsn_ = 0;      // last LSN written to the WAL
+  uint64_t snapshot_lsn_ = 0;  // LSN of the snapshot the MANIFEST names (0 = none)
+  bool dead_ = false;
+  std::string dead_reason_;
+  bool closed_ = false;
+  bool pending_flush_ = false;  // only ever set by the ack_before_flush mutant
+  std::vector<uint8_t> buf_;    // reused record buffer
+};
+
+// ---- open / recovery ---------------------------------------------------------
+
+Status StoreImpl::CreateDirs() {
+  std::error_code ec;
+  if (!fs::exists(dir_, ec)) {
+    if (!opts_.create_if_missing) return Status::InvalidArgument(dir_ + " does not exist and create_if_missing is false");
+    fs::create_directories(dir_, ec);
+    if (ec) return Status::IOError("mkdir " + dir_ + ": " + ec.message());
+    fs::path parent = fs::absolute(fs::path(dir_), ec).lexically_normal();
+    if (!parent.has_filename()) parent = parent.parent_path();
+    Status s = io::SyncDir(parent.parent_path().string());
+    if (!s.ok()) return s;
+  } else if (!fs::is_directory(dir_, ec)) {
+    return Status::InvalidArgument(dir_ + " is not a directory");
+  }
+  bool created = false;
+  for (const auto& sub : {wal_dir_, snap_dir_}) {
+    if (fs::exists(sub, ec)) continue;
+    fs::create_directory(sub, ec);
+    if (ec) return Status::IOError("mkdir " + sub + ": " + ec.message());
+    created = true;
+  }
+  return created ? io::SyncDir(dir_) : Status::Ok();
+}
+
+Status StoreImpl::TakeLock() {
+  const std::string path = io::Join(dir_, kLock);
+  lock_fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (lock_fd_ < 0) return io::ErrnoStatus("open", path, errno);
+  // flock locks belong to the open file description, so a second Open in the
+  // same process is refused too, not just one in another process.
+  if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+    const int e = errno;
+    if (e == EWOULDBLOCK) return Status::Busy(dir_ + " is open in another Store");
+    return io::ErrnoStatus("flock", path, e);
+  }
+  return Status::Ok();
+}
+
+// No MANIFEST. That is only legitimate for a new directory, or one whose
+// creation crashed before the MANIFEST was written: then no snapshot exists
+// and no segment holds a record (creation writes no records). Anything else
+// means the MANIFEST was lost, and starting empty would hide that.
+Status StoreImpl::InitFresh(format::Manifest* m) {
+  std::vector<uint64_t> snaps, segs;
+  Status s = ListNumbered(snap_dir_, ".vec", &snaps);
+  if (!s.ok()) return s;
+  if (!snaps.empty()) return Status::Corruption(dir_ + ": MANIFEST is missing but snapshots exist");
+  s = ListSegments(wal_dir_, &segs);
+  if (!s.ok()) return s;
+  for (uint64_t n : segs) {
+    const std::string p = io::Join(wal_dir_, SegmentName(n));
+    std::error_code ec;
+    const auto size = fs::file_size(p, ec);
+    if (ec) return Status::IOError("stat " + p + ": " + ec.message());
+    if (size > format::kSegmentHeaderSize)
+      return Status::Corruption(dir_ + ": MANIFEST is missing but " + p + " holds records");
+    s = io::RemoveFile(p);
+    if (!s.ok()) return s;
+  }
+  // Segment first, MANIFEST last: a crash in between leaves a header-only
+  // segment and no MANIFEST, which the check above accepts as fresh.
+  s = CreateSegment(wal_dir_, 1, opts_.dim, opts_.metric, /*base_lsn=*/1);
+  if (!s.ok()) return s;
+  *m = {opts_.dim, opts_.metric, /*snapshot_lsn=*/0, /*first_live_segment=*/1};
+  return io::WriteFileAtomic(dir_, kManifest, format::EncodeManifest(*m), nullptr, nullptr, nullptr);
+}
+
+Status StoreImpl::Apply(const format::Record& rec) {
+  if (rec.type == format::RecordType::kInsert) {
+    table_.Upsert(rec.id, rec.vec, rec.meta);
+    return Status::Ok();
+  }
+  // The writer never logs a delete of an absent id, so this is a bug or
+  // damage that happens to carry a valid checksum.
+  if (!table_.Remove(rec.id))
+    return Status::Corruption("WAL LSN " + std::to_string(rec.lsn) + " deletes id " + std::to_string(rec.id) +
+                              ", which is not present");
+  return Status::Ok();
+}
+
+Status StoreImpl::Recover() {
+  Status s = CreateDirs();
+  if (!s.ok()) return s;
+  s = TakeLock();
+  if (!s.ok()) return s;
+  for (const auto& d : {dir_, wal_dir_, snap_dir_}) {
+    s = RemoveTempFiles(d);
+    if (!s.ok()) return s;
+  }
+
+  // 1. MANIFEST.
+  format::Manifest m;
+  const std::string manifest_path = io::Join(dir_, kManifest);
+  std::vector<uint8_t> bytes;
+  s = io::ReadFile(manifest_path, &bytes);
+  if (s.code() == Status::Code::kNotFound) {
+    s = InitFresh(&m);
+    if (!s.ok()) return s;
+  } else if (!s.ok()) {
+    return s;
+  } else {
+    s = format::DecodeManifest(bytes, manifest_path, &m);
+    if (!s.ok()) return s;
+    if (m.dim != opts_.dim || m.metric != opts_.metric)
+      return Status::InvalidArgument(dir_ + " holds dim " + std::to_string(m.dim) + " metric " +
+                                     std::to_string(static_cast<int>(m.metric)) + "; opened with dim " +
+                                     std::to_string(opts_.dim) + " metric " +
+                                     std::to_string(static_cast<int>(opts_.metric)));
+  }
+  snapshot_lsn_ = m.snapshot_lsn;
+
+  // 2. Delete what a crashed checkpoint left behind. The MANIFEST is durable
+  //    and no longer references these, so they are garbage.
+  std::vector<uint64_t> segs, snaps, live;
+  s = ListSegments(wal_dir_, &segs);
+  if (!s.ok()) return s;
+  s = ListNumbered(snap_dir_, ".vec", &snaps);
+  if (!s.ok()) return s;
+  bool removed = false;
+  for (uint64_t n : segs) {
+    if (n >= m.first_live_segment) {
+      live.push_back(n);
+      continue;
+    }
+    s = io::RemoveFile(io::Join(wal_dir_, SegmentName(n)));
+    if (!s.ok()) return s;
+    removed = true;
+  }
+  for (uint64_t lsn : snaps) {
+    if (lsn == m.snapshot_lsn) continue;
+    s = io::RemoveFile(io::Join(snap_dir_, SnapshotName(lsn)));
+    if (!s.ok()) return s;
+    removed = true;
+  }
+  if (removed) {
+    s = io::SyncDir(wal_dir_);
+    if (s.ok()) s = io::SyncDir(snap_dir_);
+    if (!s.ok()) return s;
+  }
+
+  // 3. The live segments must run first_live_segment, +1, +2, ... with no gap.
+  if (live.empty() || live.front() != m.first_live_segment)
+    return Status::Corruption(wal_dir_ + ": segment " + SegmentName(m.first_live_segment) +
+                              " named by the MANIFEST is missing");
+  for (size_t i = 1; i < live.size(); ++i)
+    if (live[i] != live[i - 1] + 1)
+      return Status::Corruption(wal_dir_ + ": segment " + SegmentName(live[i - 1] + 1) + " is missing");
+
+  // 4. Snapshot.
+  if (m.snapshot_lsn > 0) {
+    const std::string path = io::Join(snap_dir_, SnapshotName(m.snapshot_lsn));
+    s = io::ReadFile(path, &bytes);
+    if (s.code() == Status::Code::kNotFound) return Status::Corruption(path + " named by the MANIFEST is missing");
+    if (!s.ok()) return s;
+    s = format::DecodeSnapshot(bytes, path, opts_.dim, opts_.metric, m.snapshot_lsn,
+                               [&](uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta) {
+                                 if (table_.Contains(id))
+                                   return Status::Corruption(path + ": id " + std::to_string(id) + " appears twice");
+                                 table_.Upsert(id, vec, meta);
+                                 return Status::Ok();
+                               });
+    if (!s.ok()) return s;
+    std::vector<uint8_t>().swap(bytes);
+  }
+
+  // 5. Replay the WAL after the snapshot; cut a torn tail.
+  ReplayResult rr;
+  s = ReplayWal(wal_dir_, live, opts_.dim, opts_.metric, m.snapshot_lsn + 1,
+                [this](const format::Record& rec) { return Apply(rec); }, &rr);
+  if (!s.ok()) return s;
+  last_lsn_ = rr.last_lsn;
+
+  // 6. Open for writes, appending to the last segment.
+  return wal_.Open(wal_dir_, live.back());
+}
+
+// ---- write path --------------------------------------------------------------
+
+Status StoreImpl::WritableLocked() {
+  if (closed_) return Status::IOError("store is closed");
+  if (dead_) return Status::IOError("store stopped accepting writes after: " + dead_reason_);
+  if (pending_flush_) {  // ack_before_flush mutant: flush the write it already acked
+    pending_flush_ = false;
+    Status s = wal_.Flush();
+    if (!s.ok()) return Fail(s);
+  }
+  return Status::Ok();
+}
+
+Status StoreImpl::RollLocked(uint64_t base_lsn) {
+  const uint64_t next = wal_.segment() + 1;
+  Status s = CreateSegment(wal_dir_, next, opts_.dim, opts_.metric, base_lsn);
+  if (!s.ok()) return Fail(s);
+  s = wal_.Open(wal_dir_, next);
+  if (!s.ok()) return Fail(s);
+  LODESTONE_TEST_POINT("wal.after_roll");
+  return Status::Ok();
+}
+
+// Appends one record carrying LSN last_lsn_ + 1 and makes it durable.
+Status StoreImpl::LogLocked(const std::vector<uint8_t>& record) {
+  if (wal_.size() > format::kSegmentHeaderSize && wal_.size() + record.size() > opts_.wal_segment_bytes) {
+    Status s = RollLocked(last_lsn_ + 1);
+    if (!s.ok()) return s;
+  }
+  Status s = wal_.Append(record);
+  if (!s.ok()) return Fail(s);
+  ++last_lsn_;
+  LODESTONE_TEST_POINT("wal.after_write");
+
+  if constexpr (mutants::kAckBeforeFlush) {
+    // Mutant: ack now, flush at the start of the next operation.
+    pending_flush_ = true;
+    return Status::Ok();
+  }
+  s = wal_.Flush();
+  if (!s.ok()) return Fail(s);
+  LODESTONE_TEST_POINT("wal.after_fsync");
+  return Status::Ok();
+}
+
+Status StoreImpl::Insert(uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta) {
+  if (vec.size() != opts_.dim)
+    return Status::InvalidArgument("vector has " + std::to_string(vec.size()) + " floats, store dim is " +
+                                   std::to_string(opts_.dim));
+  if (!AllFinite(vec)) return Status::InvalidArgument("vector holds NaN or Inf");
+  if (meta.size() > format::kMaxMetaBytes)
+    return Status::InvalidArgument("meta is " + std::to_string(meta.size()) + " bytes, limit " +
+                                   std::to_string(format::kMaxMetaBytes));
+
+  std::lock_guard<std::mutex> lk(mu_);
+  Status s = WritableLocked();
+  if (!s.ok()) return s;
+  format::EncodeInsert(last_lsn_ + 1, id, vec, meta, buf_);
+  s = LogLocked(buf_);
+  if (!s.ok()) return s;
+  table_.Upsert(id, vec, meta);  // durable first, visible second
+  return Status::Ok();
+}
+
+Status StoreImpl::Remove(uint64_t id) {
+  std::lock_guard<std::mutex> lk(mu_);
+  Status s = WritableLocked();
+  if (!s.ok()) return s;
+  if (!table_.Contains(id)) return Status::NotFound("id " + std::to_string(id));
+  format::EncodeDelete(last_lsn_ + 1, id, buf_);
+  s = LogLocked(buf_);
+  if (!s.ok()) return s;
+  table_.Remove(id);
+  return Status::Ok();
+}
+
+// ---- checkpoint --------------------------------------------------------------
+//
+// 1. Roll the WAL so every record after ckpt lands in a segment that survives.
+// 2. Write snap/<ckpt>.vec: temp, fsync, rename, fsync dir.
+// 3. Replace MANIFEST the same way, now naming the new snapshot and segment.
+// 4. Only then delete older segments and the old snapshot, and fsync the dirs.
+// A crash anywhere leaves either the old MANIFEST (old snapshot + all its
+// segments still present) or the new one; Recover() deletes the leftovers.
+Status StoreImpl::Checkpoint() {
+  std::lock_guard<std::mutex> lk(mu_);
+  Status s = WritableLocked();
+  if (!s.ok()) return s;
+  if (last_lsn_ == snapshot_lsn_) return Status::Ok();  // nothing new since the last one
+  const uint64_t ckpt = last_lsn_;
+
+  if (wal_.size() > format::kSegmentHeaderSize) {
+    s = RollLocked(ckpt + 1);
+    if (!s.ok()) return s;
+  }
+  const uint64_t first_live = wal_.segment();
+
+  std::vector<uint8_t> snap;
+  format::BeginSnapshot(opts_.dim, opts_.metric, ckpt, table_.size(), snap);
+  for (size_t slot = 0; slot < table_.rows(); ++slot)
+    if (table_.live(slot))
+      format::PutSnapshotEntry(table_.id(slot), {table_.vec(slot), opts_.dim}, table_.meta(slot), snap);
+  format::EndSnapshot(snap);
+  s = io::WriteFileAtomic(snap_dir_, SnapshotName(ckpt), snap, "ckpt.after_snapshot_fsync",
+                          "ckpt.after_snapshot_rename", nullptr);
+  if (!s.ok()) return Fail(s);
+  std::vector<uint8_t>().swap(snap);
+
+  const format::Manifest m{opts_.dim, opts_.metric, ckpt, first_live};
+  s = io::WriteFileAtomic(dir_, kManifest, format::EncodeManifest(m), nullptr, "ckpt.after_manifest_rename",
+                          "ckpt.after_dir_fsync");
+  if (!s.ok()) return Fail(s);
+  const uint64_t old_snapshot = snapshot_lsn_;
+  snapshot_lsn_ = ckpt;
+
+  std::vector<uint64_t> segs;
+  s = ListSegments(wal_dir_, &segs);
+  if (!s.ok()) return Fail(s);
+  for (uint64_t n : segs) {
+    if (n >= first_live) continue;
+    s = io::RemoveFile(io::Join(wal_dir_, SegmentName(n)));
+    if (!s.ok()) return Fail(s);
+  }
+  if (old_snapshot > 0) {
+    s = io::RemoveFile(io::Join(snap_dir_, SnapshotName(old_snapshot)));
+    if (!s.ok()) return Fail(s);
+  }
+  s = io::SyncDir(wal_dir_);
+  if (s.ok()) s = io::SyncDir(snap_dir_);
+  if (!s.ok()) return Fail(s);
+  LODESTONE_TEST_POINT("ckpt.after_wal_delete");
+  return Status::Ok();
+}
+
+// ---- reads -------------------------------------------------------------------
+
+Status StoreImpl::Search(std::span<const float> query, uint32_t k, const SearchParams& /*params*/,
+                         std::vector<Hit>* out) const {
+  if (!out) return Status::InvalidArgument("out is null");
+  if (query.size() != opts_.dim)
+    return Status::InvalidArgument("query has " + std::to_string(query.size()) + " floats, store dim is " +
+                                   std::to_string(opts_.dim));
+  if (!AllFinite(query)) return Status::InvalidArgument("query holds NaN or Inf");
+  std::lock_guard<std::mutex> lk(mu_);
+  if (closed_) return Status::IOError("store is closed");
+  *out = ExactTopK(table_, query, k, opts_.metric);
+  return Status::Ok();
+}
+
+Status StoreImpl::Get(uint64_t id, std::vector<float>* vec, std::vector<uint8_t>* meta) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (closed_) return Status::IOError("store is closed");
+  return table_.Get(id, vec, meta) ? Status::Ok() : Status::NotFound("id " + std::to_string(id));
+}
+
+Status StoreImpl::ForEachId(const std::function<void(uint64_t id)>& fn) const {
+  std::vector<uint64_t> ids;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (closed_) return Status::IOError("store is closed");
+    ids.reserve(table_.size());
+    for (size_t slot = 0; slot < table_.rows(); ++slot)
+      if (table_.live(slot)) ids.push_back(table_.id(slot));
+  }
+  for (uint64_t id : ids) fn(id);  // unlocked, so fn may call Get
+  return Status::Ok();
+}
+
+uint64_t StoreImpl::Size() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return table_.size();
+}
+
+// ---- close -------------------------------------------------------------------
+
+Status StoreImpl::CloseLocked() {
+  if (closed_) return Status::Ok();
+  Status s;
+  if (pending_flush_ && !dead_) {
+    pending_flush_ = false;
+    s = wal_.Flush();
+    if (!s.ok()) s = Fail(s);
+  }
+  wal_.Close();
+  if (lock_fd_ >= 0) ::close(lock_fd_);  // releases the flock
+  lock_fd_ = -1;
+  closed_ = true;
+  return s;
+}
+
+Status StoreImpl::Close() {
+  std::lock_guard<std::mutex> lk(mu_);
+  return CloseLocked();
+}
+
+}  // namespace
+
+Status Store::Open(const std::string& dir, const Options& opts, std::unique_ptr<Store>* out) {
+  if (!out) return Status::InvalidArgument("out is null");
+  if (dir.empty()) return Status::InvalidArgument("dir is empty");
+  if (opts.dim == 0) return Status::InvalidArgument("dim must be > 0");
+  if (opts.metric != Metric::kL2 && opts.metric != Metric::kInnerProduct)
+    return Status::InvalidArgument("unknown metric");
+  if (opts.wal_segment_bytes <= format::kSegmentHeaderSize)
+    return Status::InvalidArgument("wal_segment_bytes must exceed the segment header");
+  auto st = std::make_unique<StoreImpl>(dir, opts);
+  Status s = st->Recover();
+  if (!s.ok()) return s;  // ~StoreImpl releases the lock
+  *out = std::move(st);
+  return Status::Ok();
 }
 
 }  // namespace lodestone

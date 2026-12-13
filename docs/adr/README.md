@@ -15,4 +15,4 @@ release, backed by a measurement where it can be.
 | [007](007-insert-is-upsert.md) | Insert of an existing id replaces it | Accepted |
 | [008](008-mid-log-corruption.md) | Mid-log corruption refuses to start (OD-10) | Accepted |
 | [009](009-sift1m.md) | Benchmark dataset is SIFT1M (OD-3) | Accepted |
-| — | Flush policy (OD-1) | Open; data in [measurements/od1-fsync-2026-12-13.md](../measurements/od1-fsync-2026-12-13.md) |
+| [010](010-flush-policy.md) | One `fdatasync` per write in phase 1; group commit later (OD-1) | Accepted for phase 1 |

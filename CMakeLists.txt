@@ -30,7 +30,10 @@ endif()
 add_library(lodestone
   src/crc32c.cc
   src/distance.cc
+  src/format.cc
+  src/io.cc
   src/store.cc
+  src/wal.cc
   src/test_point.cc
 )
 target_include_directories(lodestone PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
