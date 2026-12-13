@@ -329,6 +329,9 @@ class VectorTable {
     return true;
   }
 
+  // Publishes `lsn` without a change (end of recovery). Must not go backwards.
+  void PublishLsn(uint64_t lsn) { cur_->visible.store(lsn, std::memory_order_release); }
+
   // Dead slots (tombstoned or replaced) still holding memory.
   size_t dead() const { return rows() - size(); }
 

@@ -33,7 +33,10 @@
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
+#include <condition_variable>
 #include <mutex>
+#include <optional>
+#include <thread>
 
 #include "format.h"
 #include "io.h"
@@ -118,6 +121,7 @@ class StoreImpl final : public Store {
   // Readers must have returned before the Store is destroyed (as for any
   // object); Close() alone is safe while readers run.
   ~StoreImpl() override {
+    StopCheckpointThread();
     std::lock_guard<std::mutex> lk(mu_);
     (void)CloseLocked();
   }
@@ -144,13 +148,29 @@ class StoreImpl final : public Store {
   Status WritableLocked();
   Status LogLocked(const std::vector<uint8_t>& record);
   Status RollLocked(uint64_t base_lsn);
-  Status CheckpointLocked();
-  // Runs after a confirmed write is applied. A failed automatic checkpoint
-  // kills the store for later writes but never un-confirms this one.
-  void MaybeCheckpointLocked() {
-    if (opts_.checkpoint_wal_bytes && wal_bytes_since_ckpt_ >= opts_.checkpoint_wal_bytes)
-      (void)CheckpointLocked();
+  // The whole checkpoint; callers hold ckpt_mu_ (not mu_).
+  Status RunCheckpoint();
+  // Runs after a confirmed write is applied: asks the checkpoint thread for a
+  // checkpoint and returns at once (ADR-011). A failed automatic checkpoint
+  // kills the store for later writes but never un-confirms a write.
+  //
+  // Backpressure: a writer that outruns the checkpoint thread would let the
+  // WAL, and so recovery time, grow without bound, defeating ADR-011. Once the
+  // WAL since the last checkpoint reaches twice the threshold, the writer
+  // waits (mu_ released) until a checkpoint has rolled the WAL. The write is
+  // already durable and visible; only its ack is delayed.
+  void MaybeCheckpointLocked(std::unique_lock<std::mutex>& lk) {
+    if (!opts_.checkpoint_wal_bytes || wal_bytes_since_ckpt_ < opts_.checkpoint_wal_bytes) return;
+    if (!ckpt_requested_) {
+      ckpt_requested_ = true;
+      ckpt_cv_.notify_one();
+    }
+    ckpt_rolled_cv_.wait(lk, [this] {
+      return wal_bytes_since_ckpt_ < 2 * opts_.checkpoint_wal_bytes || dead_ || ckpt_stop_;
+    });
   }
+  void CheckpointThread();
+  void StopCheckpointThread();
   // Runs after a confirmed write too. Memory only, cannot fail.
   void MaybeCompactLocked() {
     const double dead = static_cast<double>(table_.dead());
@@ -168,6 +188,7 @@ class StoreImpl final : public Store {
       dead_ = true;
       dead_reason_ = s.ToString();
     }
+    ckpt_rolled_cv_.notify_all();  // a writer waiting on backpressure must not wait forever
     return s.code() == Status::Code::kIOError ? s : Status::IOError(s.ToString());
   }
 
@@ -186,6 +207,14 @@ class StoreImpl final : public Store {
   uint64_t wal_bytes_since_ckpt_ = 0;  // record bytes in the WAL after snapshot_lsn_
   bool pending_flush_ = false;  // only ever set by the ack_before_flush mutant
   std::vector<uint8_t> buf_;    // reused record buffer
+
+  // Background checkpoints (2.2b). Lock order: ckpt_mu_, then mu_.
+  std::mutex ckpt_mu_;                // one checkpoint at a time (thread or Checkpoint())
+  std::condition_variable ckpt_cv_;   // waits on mu_: checkpoint requested or stop
+  std::condition_variable ckpt_rolled_cv_;  // waits on mu_: WAL rolled, or the store failed
+  bool ckpt_requested_ = false;       // guarded by mu_
+  bool ckpt_stop_ = false;            // guarded by mu_
+  std::thread ckpt_thread_;
 };
 
 // ---- open / recovery ---------------------------------------------------------
@@ -360,6 +389,7 @@ Status StoreImpl::Recover() {
                 [this](const format::Record& rec) { return Apply(rec); }, &rr);
   if (!s.ok()) return s;
   last_lsn_ = rr.last_lsn;
+  table_.PublishLsn(last_lsn_);  // readers and the checkpoint view start at the recovered LSN
   for (uint64_t n : live) {
     std::error_code ec;
     uint64_t sz = fs::file_size(io::Join(wal_dir_, SegmentName(n)), ec);
@@ -367,7 +397,10 @@ Status StoreImpl::Recover() {
   }
 
   // 6. Open for writes, appending to the last segment.
-  return wal_.Open(wal_dir_, live.back());
+  s = wal_.Open(wal_dir_, live.back());
+  if (!s.ok()) return s;
+  ckpt_thread_ = std::thread([this] { CheckpointThread(); });
+  return Status::Ok();
 }
 
 // ---- write path --------------------------------------------------------------
@@ -425,7 +458,7 @@ Status StoreImpl::Insert(uint64_t id, std::span<const float> vec, std::span<cons
     return Status::InvalidArgument("meta is " + std::to_string(meta.size()) + " bytes, limit " +
                                    std::to_string(format::kMaxMetaBytes));
 
-  std::lock_guard<std::mutex> lk(mu_);
+  std::unique_lock<std::mutex> lk(mu_);
   Status s = WritableLocked();
   if (!s.ok()) return s;
   format::EncodeInsert(last_lsn_ + 1, id, vec, meta, buf_);
@@ -433,12 +466,12 @@ Status StoreImpl::Insert(uint64_t id, std::span<const float> vec, std::span<cons
   if (!s.ok()) return s;
   table_.Upsert(last_lsn_, id, vec, meta);  // durable first, visible second
   MaybeCompactLocked();
-  MaybeCheckpointLocked();
+  MaybeCheckpointLocked(lk);
   return Status::Ok();
 }
 
 Status StoreImpl::Remove(uint64_t id) {
-  std::lock_guard<std::mutex> lk(mu_);
+  std::unique_lock<std::mutex> lk(mu_);
   Status s = WritableLocked();
   if (!s.ok()) return s;
   if (!table_.Contains(id)) return Status::NotFound("id " + std::to_string(id));
@@ -447,7 +480,7 @@ Status StoreImpl::Remove(uint64_t id) {
   if (!s.ok()) return s;
   table_.Remove(last_lsn_, id);
   MaybeCompactLocked();
-  MaybeCheckpointLocked();
+  MaybeCheckpointLocked(lk);
   return Status::Ok();
 }
 
@@ -460,58 +493,102 @@ Status StoreImpl::Remove(uint64_t id) {
 // A crash anywhere leaves either the old MANIFEST (old snapshot + all its
 // segments still present) or the new one; Recover() deletes the leftovers.
 Status StoreImpl::Checkpoint() {
-  std::lock_guard<std::mutex> lk(mu_);
-  return CheckpointLocked();
+  std::lock_guard<std::mutex> ck(ckpt_mu_);
+  return RunCheckpoint();
 }
 
-Status StoreImpl::CheckpointLocked() {
-  Status s = WritableLocked();
-  if (!s.ok()) return s;
-  if (last_lsn_ == snapshot_lsn_) return Status::Ok();  // nothing new since the last one
-  const uint64_t ckpt = last_lsn_;
-
-  if (wal_.size() > format::kSegmentHeaderSize) {
-    s = RollLocked(ckpt + 1);
+// Phase 2.2b: only step 1 (roll, and pick the LSN) holds the writer mutex.
+// The snapshot is serialised from a reader Snapshot pinned at that LSN while
+// the writer carries on appending to the new segment. Steps 2-4 touch only
+// files the writer no longer writes to.
+Status StoreImpl::RunCheckpoint() {
+  uint64_t ckpt, first_live, old_snapshot;
+  std::optional<Snapshot> view;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    ckpt_requested_ = false;
+    Status s = WritableLocked();
     if (!s.ok()) return s;
+    if (last_lsn_ == snapshot_lsn_) return Status::Ok();  // nothing new since the last one
+    ckpt = last_lsn_;
+    if (wal_.size() > format::kSegmentHeaderSize) {
+      s = RollLocked(ckpt + 1);
+      if (!s.ok()) return s;
+    }
+    first_live = wal_.segment();
+    wal_bytes_since_ckpt_ = 0;  // what is written from here on lands in first_live or later
+    ckpt_rolled_cv_.notify_all();
+    old_snapshot = snapshot_lsn_;
+    view.emplace(table_.Read());  // everything up to ckpt is published; nothing after it yet
   }
-  const uint64_t first_live = wal_.segment();
+  auto fail = [this](Status s) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return Fail(std::move(s));
+  };
+  if (view->lsn() != ckpt) return fail(Status::Corruption("checkpoint view at LSN " + std::to_string(view->lsn()) +
+                                                         ", expected " + std::to_string(ckpt)));
 
   std::vector<uint8_t> snap;
-  const Snapshot view = table_.Read();  // as of ckpt: the writer published everything up to it
-  format::BeginSnapshot(opts_.dim, opts_.metric, ckpt, view.size(), snap);
-  for (size_t slot = 0; slot < view.rows(); ++slot)
-    if (view.live(slot)) format::PutSnapshotEntry(view.id(slot), {view.vec(slot), opts_.dim}, view.meta(slot), snap);
+  uint64_t count = 0;
+  for (size_t slot = 0; slot < view->rows(); ++slot) count += view->live(slot);
+  format::BeginSnapshot(opts_.dim, opts_.metric, ckpt, count, snap);
+  for (size_t slot = 0; slot < view->rows(); ++slot)
+    if (view->live(slot)) format::PutSnapshotEntry(view->id(slot), {view->vec(slot), opts_.dim}, view->meta(slot), snap);
   format::EndSnapshot(snap);
-  s = io::WriteFileAtomic(snap_dir_, SnapshotName(ckpt), snap, "ckpt.after_snapshot_fsync",
-                          "ckpt.after_snapshot_rename", nullptr);
-  if (!s.ok()) return Fail(s);
+  view.reset();  // unpin: a table compacted meanwhile can be freed
+  Status s = io::WriteFileAtomic(snap_dir_, SnapshotName(ckpt), snap, "ckpt.after_snapshot_fsync",
+                                 "ckpt.after_snapshot_rename", nullptr);
+  if (!s.ok()) return fail(s);
   std::vector<uint8_t>().swap(snap);
 
   const format::Manifest m{opts_.dim, opts_.metric, ckpt, first_live};
   s = io::WriteFileAtomic(dir_, kManifest, format::EncodeManifest(m), nullptr, "ckpt.after_manifest_rename",
                           "ckpt.after_dir_fsync");
-  if (!s.ok()) return Fail(s);
-  const uint64_t old_snapshot = snapshot_lsn_;
-  snapshot_lsn_ = ckpt;
-  wal_bytes_since_ckpt_ = 0;
+  if (!s.ok()) return fail(s);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    snapshot_lsn_ = ckpt;
+  }
 
   std::vector<uint64_t> segs;
   s = ListSegments(wal_dir_, &segs);
-  if (!s.ok()) return Fail(s);
+  if (!s.ok()) return fail(s);
   for (uint64_t n : segs) {
     if (n >= first_live) continue;
     s = io::RemoveFile(io::Join(wal_dir_, SegmentName(n)));
-    if (!s.ok()) return Fail(s);
+    if (!s.ok()) return fail(s);
   }
   if (old_snapshot > 0) {
     s = io::RemoveFile(io::Join(snap_dir_, SnapshotName(old_snapshot)));
-    if (!s.ok()) return Fail(s);
+    if (!s.ok()) return fail(s);
   }
   s = io::SyncDir(wal_dir_);
   if (s.ok()) s = io::SyncDir(snap_dir_);
-  if (!s.ok()) return Fail(s);
+  if (!s.ok()) return fail(s);
   LODESTONE_TEST_POINT("ckpt.after_wal_delete");
   return Status::Ok();
+}
+
+void StoreImpl::CheckpointThread() {
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      ckpt_cv_.wait(lk, [this] { return ckpt_stop_ || ckpt_requested_; });
+      if (ckpt_stop_) return;
+    }
+    std::lock_guard<std::mutex> ck(ckpt_mu_);
+    (void)RunCheckpoint();  // a failure has already stopped writes (Fail)
+  }
+}
+
+void StoreImpl::StopCheckpointThread() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    ckpt_stop_ = true;
+  }
+  ckpt_cv_.notify_all();
+  ckpt_rolled_cv_.notify_all();
+  if (ckpt_thread_.joinable()) ckpt_thread_.join();
 }
 
 // ---- compaction (2.2) -------------------------------------------------------
@@ -575,6 +652,8 @@ Status StoreImpl::CloseLocked() {
 }
 
 Status StoreImpl::Close() {
+  StopCheckpointThread();                     // lets a running checkpoint finish
+  std::lock_guard<std::mutex> ck(ckpt_mu_);  // and waits out a Checkpoint() call
   std::lock_guard<std::mutex> lk(mu_);
   return CloseLocked();
 }

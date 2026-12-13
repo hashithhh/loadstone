@@ -90,9 +90,10 @@ bool IsInterval(std::vector<uint64_t> ids, std::string* why) {
 // the write it has not published yet.
 // ---------------------------------------------------------------------------
 #ifdef LODESTONE_TEST_POINTS
-std::atomic<int> g_stall_state{0};  // 0 off, 1 armed, 2 writer is stalled, 3 release
-void StallAfterFsync(const char* name) {
-  if (std::string(name) != "wal.after_fsync") return;
+std::atomic<int> g_stall_state{0};  // 0 off, 1 armed, 2 a thread is stalled, 3 release
+std::atomic<const char*> g_stall_at{"wal.after_fsync"};
+void StallAt(const char* name) {
+  if (std::string(name) != g_stall_at.load()) return;
   int armed = 1;
   if (!g_stall_state.compare_exchange_strong(armed, 2)) return;
   while (g_stall_state.load() != 3) std::this_thread::yield();
@@ -112,7 +113,8 @@ TEST(ConcurrencyTest, ReadsDoNotWaitForAStalledWriter) {
   auto p1 = testing::MakePayload(kSeed, 1, o.dim), p2 = testing::MakePayload(kSeed, 2, o.dim);
   ASSERT_TRUE(st->Insert(1, p1.vec, p1.meta).ok());
 
-  testpoint::SetHook(&StallAfterFsync);
+  g_stall_at = "wal.after_fsync";
+  testpoint::SetHook(&StallAt);
   g_stall_state = 1;
   std::thread writer([&] { EXPECT_TRUE(st->Insert(2, p2.vec, p2.meta).ok()); });
   while (g_stall_state.load() != 2) std::this_thread::yield();
@@ -133,6 +135,51 @@ TEST(ConcurrencyTest, ReadsDoNotWaitForAStalledWriter) {
   g_stall_state = 0;
   EXPECT_TRUE(st->Get(2, nullptr, nullptr).ok());
   EXPECT_EQ(st->Size(), 2u);
+  st.reset();
+  fs::remove_all(dir);
+#endif
+}
+
+// A checkpoint stalled after writing its snapshot (2.2b, ADR-011) holds up
+// neither writes nor reads: only the WAL roll is done under the writer mutex.
+TEST(ConcurrencyTest, CheckpointDoesNotStallWrites) {
+#ifndef LODESTONE_TEST_POINTS
+  GTEST_SKIP() << "needs LODESTONE_TEST_POINTS (debug, asan, tsan presets)";
+#else
+  const fs::path dir = TestDir("ckpt");
+  fs::remove_all(dir);
+  Options o;
+  o.dim = 8;
+  o.checkpoint_wal_bytes = 0;
+  std::unique_ptr<Store> st;
+  ASSERT_TRUE(Store::Open(dir.string(), o, &st).ok());
+  for (uint64_t id = 0; id < 50; ++id) {
+    auto p = testing::MakePayload(kSeed, id, o.dim);
+    ASSERT_TRUE(st->Insert(id, p.vec, p.meta).ok());
+  }
+  g_stall_at = "ckpt.after_snapshot_fsync";
+  testpoint::SetHook(&StallAt);
+  g_stall_state = 1;
+  std::thread ckpt([&] { EXPECT_TRUE(st->Checkpoint().ok()); });
+  while (g_stall_state.load() != 2) std::this_thread::yield();
+
+  for (uint64_t id = 50; id < 60; ++id) {  // would deadlock if the checkpoint held the writer mutex
+    auto p = testing::MakePayload(kSeed, id, o.dim);
+    ASSERT_TRUE(st->Insert(id, p.vec, p.meta).ok());
+  }
+  ASSERT_TRUE(st->Remove(3).ok());
+  EXPECT_EQ(st->Size(), 59u);
+
+  g_stall_state = 3;
+  ckpt.join();
+  testpoint::SetHook(nullptr);
+  g_stall_state = 0;
+  ASSERT_TRUE(st->Close().ok());
+  st.reset();
+  ASSERT_TRUE(Store::Open(dir.string(), o, &st).ok());  // snapshot at LSN 50 + the 11 writes after it
+  EXPECT_EQ(st->Size(), 59u);
+  EXPECT_EQ(st->Get(3, nullptr, nullptr).code(), Status::Code::kNotFound);
+  EXPECT_TRUE(st->Get(59, nullptr, nullptr).ok());
   st.reset();
   fs::remove_all(dir);
 #endif
