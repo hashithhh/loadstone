@@ -17,6 +17,7 @@ add_executable(lodestone_tests
   concurrency_test.cc
   vector_table_test.cc
   hnsw_test.cc
+  index_file_test.cc
 )
 target_link_libraries(lodestone_tests PRIVATE lodestone GTest::gtest_main)
 target_include_directories(lodestone_tests PRIVATE ${CMAKE_SOURCE_DIR}/tools/common ${CMAKE_SOURCE_DIR}/src)
