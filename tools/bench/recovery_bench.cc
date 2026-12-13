@@ -27,6 +27,7 @@ int main(int argc, char** argv) {
   const std::string mode = argv[1];
   Options opts;
   const int dim_arg = mode == "load" ? 4 : 3;
+  opts.checkpoint_wal_bytes = 0;  // D2 measures raw replay of the whole log
   opts.dim = argc > dim_arg ? static_cast<uint32_t>(std::strtoul(argv[dim_arg], nullptr, 10)) : 128;
 
   auto t0 = std::chrono::steady_clock::now();

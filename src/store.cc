@@ -134,6 +134,13 @@ class StoreImpl final : public Store {
   Status WritableLocked();
   Status LogLocked(const std::vector<uint8_t>& record);
   Status RollLocked(uint64_t base_lsn);
+  Status CheckpointLocked();
+  // Runs after a confirmed write is applied. A failed automatic checkpoint
+  // kills the store for later writes but never un-confirms this one.
+  void MaybeCheckpointLocked() {
+    if (opts_.checkpoint_wal_bytes && wal_bytes_since_ckpt_ >= opts_.checkpoint_wal_bytes)
+      (void)CheckpointLocked();
+  }
   Status CloseLocked();
   // Records the first write-path failure; from then on writes return IOError.
   Status Fail(Status s) {
@@ -156,6 +163,7 @@ class StoreImpl final : public Store {
   bool dead_ = false;
   std::string dead_reason_;
   bool closed_ = false;
+  uint64_t wal_bytes_since_ckpt_ = 0;  // record bytes in the WAL after snapshot_lsn_
   bool pending_flush_ = false;  // only ever set by the ack_before_flush mutant
   std::vector<uint8_t> buf_;    // reused record buffer
 };
@@ -332,6 +340,11 @@ Status StoreImpl::Recover() {
                 [this](const format::Record& rec) { return Apply(rec); }, &rr);
   if (!s.ok()) return s;
   last_lsn_ = rr.last_lsn;
+  for (uint64_t n : live) {
+    std::error_code ec;
+    uint64_t sz = fs::file_size(io::Join(wal_dir_, SegmentName(n)), ec);
+    if (!ec && sz > format::kSegmentHeaderSize) wal_bytes_since_ckpt_ += sz - format::kSegmentHeaderSize;
+  }
 
   // 6. Open for writes, appending to the last segment.
   return wal_.Open(wal_dir_, live.back());
@@ -369,6 +382,7 @@ Status StoreImpl::LogLocked(const std::vector<uint8_t>& record) {
   Status s = wal_.Append(record);
   if (!s.ok()) return Fail(s);
   ++last_lsn_;
+  wal_bytes_since_ckpt_ += record.size();
   LODESTONE_TEST_POINT("wal.after_write");
 
   if constexpr (mutants::kAckBeforeFlush) {
@@ -398,6 +412,7 @@ Status StoreImpl::Insert(uint64_t id, std::span<const float> vec, std::span<cons
   s = LogLocked(buf_);
   if (!s.ok()) return s;
   table_.Upsert(id, vec, meta);  // durable first, visible second
+  MaybeCheckpointLocked();
   return Status::Ok();
 }
 
@@ -410,6 +425,7 @@ Status StoreImpl::Remove(uint64_t id) {
   s = LogLocked(buf_);
   if (!s.ok()) return s;
   table_.Remove(id);
+  MaybeCheckpointLocked();
   return Status::Ok();
 }
 
@@ -423,6 +439,10 @@ Status StoreImpl::Remove(uint64_t id) {
 // segments still present) or the new one; Recover() deletes the leftovers.
 Status StoreImpl::Checkpoint() {
   std::lock_guard<std::mutex> lk(mu_);
+  return CheckpointLocked();
+}
+
+Status StoreImpl::CheckpointLocked() {
   Status s = WritableLocked();
   if (!s.ok()) return s;
   if (last_lsn_ == snapshot_lsn_) return Status::Ok();  // nothing new since the last one
@@ -451,6 +471,7 @@ Status StoreImpl::Checkpoint() {
   if (!s.ok()) return Fail(s);
   const uint64_t old_snapshot = snapshot_lsn_;
   snapshot_lsn_ = ckpt;
+  wal_bytes_since_ckpt_ = 0;
 
   std::vector<uint64_t> segs;
   s = ListSegments(wal_dir_, &segs);

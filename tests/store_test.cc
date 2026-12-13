@@ -271,5 +271,39 @@ TEST_F(StoreTest, SearchMatchesBruteForceAndSkipsDeleted) {
   EXPECT_EQ(st->Search(bad, 10, {}, &got).code(), Status::Code::kInvalidArgument);
 }
 
+TEST_F(StoreTest, AutomaticCheckpointBoundsTheWal) {
+  opts_.checkpoint_wal_bytes = 4096;  // a few dozen records at dim 8
+  {
+    auto st = Open();
+    for (uint64_t id = 1; id <= 500; ++id) Put(*st, id);
+    for (uint64_t id = 1; id <= 500; id += 3) ASSERT_TRUE(st->Remove(id).ok());
+  }
+  uint64_t wal_bytes = 0;
+  for (const auto& e : fs::directory_iterator(dir_ / "wal")) wal_bytes += fs::file_size(e.path());
+  EXPECT_LT(wal_bytes, 3 * 4096u) << "the WAL kept growing; automatic checkpoints did not run";
+  EXPECT_FALSE(Files(dir_ / "snap").empty());
+
+  auto st = Open();
+  EXPECT_EQ(st->Size(), 500u - 167u);
+  for (uint64_t id = 1; id <= 500; ++id) {
+    std::vector<float> v;
+    std::vector<uint8_t> m;
+    Status s = st->Get(id, &v, &m);
+    if ((id - 1) % 3 == 0) {
+      EXPECT_EQ(s.code(), Status::Code::kNotFound) << id;
+    } else {
+      ASSERT_TRUE(s.ok()) << id;
+      EXPECT_EQ(v, testing::MakePayload(kSeed, id, kDim).vec) << id;
+    }
+  }
+}
+
+TEST_F(StoreTest, ZeroThresholdNeverCheckpointsOnItsOwn) {
+  opts_.checkpoint_wal_bytes = 0;
+  auto st = Open();
+  for (uint64_t id = 1; id <= 300; ++id) Put(*st, id);
+  EXPECT_TRUE(Files(dir_ / "snap").empty());
+}
+
 }  // namespace
 }  // namespace lodestone

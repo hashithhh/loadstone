@@ -56,6 +56,9 @@ int main(int argc, char** argv) {
   const std::string mode = argv[1];
   Options opts;
   opts.dim = static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 10));
+  // Small automatic-checkpoint threshold so kills also land inside the
+  // checkpoints the store starts on its own, not only explicit "C" ops.
+  if (const char* c = std::getenv("LODESTONE_KILLEE_CKPT_BYTES")) opts.checkpoint_wal_bytes = std::strtoull(c, nullptr, 10);
   const uint64_t seed = std::strtoull(argv[4], nullptr, 10);
 
   auto t0 = std::chrono::steady_clock::now();

@@ -4,6 +4,7 @@
 # Builds the killtest preset and both mutants, runs the real build (must pass)
 # and each mutant (must FAIL). Exit 0 only if all three verdicts are right.
 set -uo pipefail
+export LODESTONE_KILLEE_CKPT_BYTES="${LODESTONE_KILLEE_CKPT_BYTES:-262144}"  # auto checkpoint every 256 KiB of WAL
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TRIALS="${1:-100}"; SEED="${2:-1}"
 LAZYFS="$ROOT/third_party/lazyfs/lazyfs"
@@ -25,21 +26,32 @@ run_one() {  # $1 = preset; prints the killtest exit code
   mkfifo "$RUN/$preset/faults.fifo" "$RUN/$preset/faults_completed.fifo" 2>/dev/null || true
   (cd "$LAZYFS" && ./scripts/mount-lazyfs.sh -c "$RUN/$preset.toml" -m "$mnt" -r "$root" -s) >/dev/null
   for _ in $(seq 50); do mountpoint -q "$mnt" && break; sleep 0.1; done
+  mountpoint -q "$mnt" || { echo "LazyFS did not mount for $preset (see $RUN/$preset/lazyfs.log)" >&2; echo 99; return; }
   "$ROOT/build/$preset/tools/lodestone_killtest" \
       --killee "$ROOT/build/$preset/tools/lodestone_killee" --dir "$mnt/data" \
       --trials "$TRIALS" --seed "$SEED" \
       --lazyfs-fifo "$RUN/$preset/faults.fifo" --lazyfs-done-fifo "$RUN/$preset/faults_completed.fifo" \
-      --out "$RUN/$preset.csv" > "$RUN/$preset.log" 2>&1
+      ${POINTS:+--points "$POINTS"} --out "$RUN/$preset.csv" > "$RUN/$preset.log" 2>&1
   local rc=$?
   (cd "$LAZYFS" && ./scripts/umount-lazyfs.sh -m "$mnt") >/dev/null 2>&1 || fusermount3 -uz "$mnt"
   echo $rc
 }
 
+# Test points the core defines (1.6c): listed by a short SIGKILL probe run.
+POINTS="$RUN/points.txt"
+LODESTONE_TEST_POINT_LOG="$POINTS" "$ROOT/build/killtest/tools/lodestone_killtest" \
+    --killee "$ROOT/build/killtest/tools/lodestone_killee" --dir "$RUN/probe-data" --trials 3 \
+    --checkpoint-p 0.2 --out "$RUN/probe.csv" >/dev/null 2>&1 || true
+sort -u -o "$POINTS" "$POINTS" 2>/dev/null || : > "$POINTS"
+rm -rf "$RUN/probe-data"
+
 ok=1
 real=$(run_one killtest)
 [[ $real == 0 ]] && echo "real build:              PASS (as required)" || { echo "real build:              FAIL  <- durability bug, see $RUN/killtest.log"; ok=0; }
+[[ $real == 99 ]] && { echo "aborted: LazyFS not mounted"; exit 1; }
 for m in mutant-skip-fsync mutant-ack-before-flush; do
   rc=$(run_one "$m")
+  [[ $rc == 99 ]] && { echo "aborted: LazyFS not mounted"; exit 1; }
   [[ $rc != 0 ]] && printf '%-24s FAIL (as required, the test has teeth)\n' "$m:" \
                  || { printf '%-24s PASS  <- the test cannot see this bug\n' "$m:"; ok=0; }
 done

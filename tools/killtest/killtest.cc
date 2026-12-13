@@ -41,13 +41,14 @@ struct Args {
   uint32_t dim = 16;
   int max_ms = 400;
   double point_fraction = 0.3;
+  double ack_kill_fraction = 0.3;
   double delete_p = 0.15, checkpoint_p = 0.02;
 };
 
 [[noreturn]] void Usage() {
   std::fprintf(stderr,
                "usage: lodestone_killtest --killee PATH --dir DIR [--trials N] [--seed S] [--dim D]\n"
-               "         [--max-ms MS] [--points FILE] [--point-fraction F] [--lazyfs-fifo PATH --lazyfs-done-fifo PATH]\n"
+               "         [--max-ms MS] [--points FILE] [--point-fraction F] [--ack-kill-fraction F] [--lazyfs-fifo PATH --lazyfs-done-fifo PATH]\n"
                "         [--delete-p P] [--checkpoint-p P] [--out results.csv]\n");
   std::exit(64);
 }
@@ -69,6 +70,7 @@ Args Parse(int argc, char** argv) {
     else if (k == "--dim") a.dim = static_cast<uint32_t>(std::stoul(v));
     else if (k == "--max-ms") a.max_ms = std::stoi(v);
     else if (k == "--point-fraction") a.point_fraction = std::stod(v);
+    else if (k == "--ack-kill-fraction") a.ack_kill_fraction = std::stod(v);
     else if (k == "--delete-p") a.delete_p = std::stod(v);
     else if (k == "--checkpoint-p") a.checkpoint_p = std::stod(v);
     else Usage();
@@ -194,7 +196,15 @@ int main(int argc, char** argv) {
       kill_at = pt + ":" + std::to_string(nth);
       stratum = "point:" + pt;
     }
-    int kill_ms = kill_at.empty() ? 1 + static_cast<int>(rng() % static_cast<uint64_t>(a.max_ms)) : a.max_ms * 5;
+    // "on-ack" stratum: kill the instant the N-th ack arrives, before the next
+    // request. This is the window an ack-before-flush bug lives in: the client
+    // has been told "durable" and the machine dies right then.
+    uint64_t kill_on_ack = 0;
+    if (kill_at.empty() && std::uniform_real_distribution<>(0, 1)(rng) < a.ack_kill_fraction) {
+      kill_on_ack = 1 + rng() % 300;
+      stratum = "on-ack";
+    }
+    int kill_ms = kill_on_ack ? a.max_ms * 20 : kill_at.empty() ? 1 + static_cast<int>(rng() % static_cast<uint64_t>(a.max_ms)) : a.max_ms * 5;
 
     // ---- drive writes until the kill ---------------------------------------
     Child c = Spawn(a, "serve", kill_at);
@@ -253,6 +263,7 @@ int main(int argc, char** argv) {
           present_ids.push_back(id);
         }
         if (op == 'D') ledger[id] = State::kDeleted;
+        if (kill_on_ack && acked == kill_on_ack) break;
       } else {
         errors.push_back("op " + std::string(1, op) + " " + std::to_string(id) + ": " + line);
         // A refused op must not have happened; treat it as maybe and let verify decide.
@@ -271,16 +282,25 @@ int main(int argc, char** argv) {
 
     // ---- power loss: drop everything that was not fsynced -------------------
     if (!a.lazyfs_fifo.empty()) {
-      {
-        std::ofstream fifo(a.lazyfs_fifo);
-        fifo << "lazyfs::clear-cache\n";
+      // O_NONBLOCK: if LazyFS is not running there is no reader, open fails
+      // with ENXIO, and the run stops instead of hanging forever.
+      int ffd = ::open(a.lazyfs_fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+      if (ffd < 0 || !WriteAll(ffd, "lazyfs::clear-cache\n")) {
+        std::fprintf(stderr, "cannot reach LazyFS at %s: %s\n", a.lazyfs_fifo.c_str(), std::strerror(errno));
+        return 2;
       }
+      ::close(ffd);
       // clear-cache is asynchronous; LazyFS writes "finished::clear-cache" to
       // fifo_path_completed when done. Checking before that would be a race.
       if (!a.lazyfs_done_fifo.empty()) {
-        std::ifstream done(a.lazyfs_done_fifo);
-        std::string msg;
-        std::getline(done, msg);
+        int dfd = ::open(a.lazyfs_done_fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        std::string dbuf, msg;
+        bool to = false;
+        if (dfd < 0 || !ReadLine(dfd, dbuf, msg, std::chrono::steady_clock::now() + std::chrono::seconds(30), &to)) {
+          std::fprintf(stderr, "LazyFS did not confirm clear-cache within 30 s\n");
+          return 2;
+        }
+        ::close(dfd);
         if (msg.find("clear-cache") == std::string::npos) errors.push_back("lazyfs said: " + msg);
       }
     }
@@ -329,10 +349,17 @@ int main(int argc, char** argv) {
       bool here = live.count(id) != 0;
       switch (s) {
         case State::kPresent:
-          if (!here) errors.push_back("LOST confirmed insert id " + std::to_string(id));
+          if (!here) {
+            errors.push_back("LOST confirmed insert id " + std::to_string(id));
+            s = State::kDeleted;  // report each loss once, in the trial that caused it
+          }
           break;
         case State::kDeleted:
-          if (here) errors.push_back("confirmed delete undone, id " + std::to_string(id));
+          if (here) {
+            errors.push_back("confirmed delete undone, id " + std::to_string(id));
+            s = State::kPresent;
+            present_ids.push_back(id);
+          }
           break;
         case State::kMaybeInsert:
           s = here ? State::kPresent : State::kDeleted;  // resolve; "deleted" == absent

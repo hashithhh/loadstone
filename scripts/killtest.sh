@@ -4,6 +4,7 @@
 # Discovers the test points the core defines with a short probe run, then
 # kills ~30% of trials at one of them (stratified, 1.6c).
 set -euo pipefail
+export LODESTONE_KILLEE_CKPT_BYTES="${LODESTONE_KILLEE_CKPT_BYTES:-262144}"  # auto checkpoint every 256 KiB of WAL
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TRIALS="${1:-100}"; SEED="${2:-1}"
 cmake --preset killtest >/dev/null && cmake --build --preset killtest >/dev/null

@@ -16,3 +16,5 @@ release, backed by a measurement where it can be.
 | [008](008-mid-log-corruption.md) | Mid-log corruption refuses to start (OD-10) | Accepted |
 | [009](009-sift1m.md) | Benchmark dataset is SIFT1M (OD-3) | Accepted |
 | [010](010-flush-policy.md) | One `fdatasync` per write in phase 1; group commit later (OD-1) | Accepted for phase 1 |
+| [011](011-checkpoint-trigger.md) | Automatic checkpoint every 64 MiB of WAL (OD-6) | Accepted |
+| [012](012-record-platform.md) | Every D1/D2 number carries its platform (OD-8) | Accepted |
