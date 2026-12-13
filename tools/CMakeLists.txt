@@ -1,0 +1,8 @@
+add_executable(lodestone_killee killtest/killee.cc)
+target_link_libraries(lodestone_killee PRIVATE lodestone)
+target_include_directories(lodestone_killee PRIVATE common)
+
+add_executable(lodestone_killtest killtest/killtest.cc)
+target_include_directories(lodestone_killtest PRIVATE common)
+
+add_executable(lodestone_bench_fsync bench/bench_fsync.cc)

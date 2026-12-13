@@ -1,0 +1,31 @@
+{
+  "version": 6,
+  "configurePresets": [
+    { "name": "base", "hidden": true, "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}" },
+    { "name": "debug",   "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
+    { "name": "release", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "asan",    "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LODESTONE_SANITIZER": "address" } },
+    { "name": "tsan",    "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LODESTONE_SANITIZER": "thread" } },
+    { "name": "killtest", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LODESTONE_TEST_POINTS": "ON" } },
+    { "name": "mutant-skip-fsync", "inherits": "killtest",
+      "cacheVariables": { "LODESTONE_MUTANT": "skip_fsync" } },
+    { "name": "mutant-ack-before-flush", "inherits": "killtest",
+      "cacheVariables": { "LODESTONE_MUTANT": "ack_before_flush" } }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "killtest", "configurePreset": "killtest" },
+    { "name": "mutant-skip-fsync", "configurePreset": "mutant-skip-fsync" },
+    { "name": "mutant-ack-before-flush", "configurePreset": "mutant-ack-before-flush" }
+  ],
+  "testPresets": [
+    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
+    { "name": "asan",  "configurePreset": "asan",  "output": { "outputOnFailure": true } },
+    { "name": "tsan",  "configurePreset": "tsan",  "output": { "outputOnFailure": true } }
+  ]
+}

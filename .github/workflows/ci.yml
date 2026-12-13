@@ -1,0 +1,45 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { preset: debug, cxx: g++ }
+          - { preset: debug, cxx: clang++ }
+          - { preset: asan,  cxx: clang++ }
+          - { preset: tsan,  cxx: clang++ }
+    name: ${{ matrix.preset }} (${{ matrix.cxx }})
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }}
+
+  killtest:
+    # SIGKILL mode only; LazyFS power loss (1.6a) needs FUSE and runs locally.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: kill test (skipped until Store::Open is implemented)
+        run: |
+          cmake --preset killtest && cmake --build --preset killtest
+          if ./build/killtest/tools/lodestone_killee verify /tmp/probe 4 1 2>&1 | grep -q NotImplemented; then
+            echo "Store not implemented yet; skipping"; exit 0
+          fi
+          scripts/killtest.sh 100 "${{ github.run_number }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: killtest-runs
+          path: killtest-runs/
+          if-no-files-found: ignore

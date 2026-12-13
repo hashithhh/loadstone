@@ -1,0 +1,16 @@
+# LazyFS config for the Lodestone power-loss kill test (1.6a).
+# @RUN@ is replaced by scripts/killtest-powerloss.sh.
+[faults]
+fifo_path="@RUN@/faults.fifo"
+fifo_path_completed="@RUN@/faults_completed.fifo"
+
+[cache]
+apply_eviction=false
+
+[cache.simple]
+custom_size="1GB"
+blocks_per_page=1
+
+[file system]
+log_all_operations=false
+logfile="@RUN@/lazyfs.log"

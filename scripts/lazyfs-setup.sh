@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Builds LazyFS into third_party/lazyfs (1.6a). Needs, once, with sudo:
+#   sudo apt install libfuse3-dev fuse3
+#   echo user_allow_other | sudo tee -a /etc/fuse.conf
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEST="$ROOT/third_party/lazyfs"
+REF="${LAZYFS_REF:-main}"   # pin a commit here once a run is recorded
+
+pkg-config --exists fuse3 || { echo "libfuse3-dev missing: sudo apt install libfuse3-dev fuse3" >&2; exit 1; }
+grep -q '^user_allow_other' /etc/fuse.conf || { echo "add 'user_allow_other' to /etc/fuse.conf (sudo)" >&2; exit 1; }
+
+if [[ ! -d "$DEST/.git" ]]; then
+  git clone https://github.com/dsrhaslab/lazyfs.git "$DEST"
+fi
+git -C "$DEST" fetch -q origin && git -C "$DEST" checkout -q "$REF"
+echo "LazyFS at $(git -C "$DEST" rev-parse --short HEAD)"
+(cd "$DEST/libs/libpcache" && ./build.sh)
+(cd "$DEST/lazyfs" && ./build.sh)
+echo "built: $DEST/lazyfs/build/lazyfs"
