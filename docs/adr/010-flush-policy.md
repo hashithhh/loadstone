@@ -1,5 +1,5 @@
 # ADR-010: One fdatasync per write in phase 1 (OD-1)
-**Status:** Accepted for phase 1 (2026-12-13). Revisit before phase 4.
+**Status:** Accepted (2026-12-13); confirmed after the phase 4 revisit (2026-12-14, owner: keep the default).
 
 **Decision.** Every `Insert`/`Remove` writes its record with one `write()` and returns OK only after an `fdatasync` of the active WAL segment has returned success. No batching. A failed `fdatasync` (or any other write-path I/O error) is fatal: the store returns `IOError` and accepts no further writes; it never retries.
 
@@ -16,4 +16,6 @@
 server), so group commit would cover something. Recommended: keep one
 `fdatasync` per write for now; adding group commit needs ADR-008 refined in
 the same change and the power-loss kill test re-run. Decision put to the
-owner on 2026-12-14; this ADR stays as is until answered.
+owner on 2026-12-14. **Answer (2026-12-14): keep one `fdatasync` per write.**
+Group commit is future work, and must come with the ADR-008 refinement and a
+fresh power-loss run.

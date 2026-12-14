@@ -1,5 +1,5 @@
 # ADR-014: Compact when half the slots are dead (phase 2.2)
-**Status:** Accepted, provisional until 3.4a (2026-12-13). 3.4a measured 2026-12-14 (below); threshold kept at 0.5 pending the owner's call.
+**Status:** Accepted (2026-12-13). 3.4a measured 2026-12-14 (below); owner kept the threshold at 0.5 (2026-12-14).
 
 **Decision.** Deletes and replacements only set a slot's `death` LSN. After a
 confirmed write, if dead slots are at least `compact_dead_fraction` (default
@@ -33,6 +33,5 @@ at ef 64 is 1.1x / 1.5x / 1.8x the compacted graph's. At equal latency the
 compacted graph wins by about 0.02 recall at 50% dead. Against that, one
 compaction at 1M stalls the writer for 15-27 s here, and the stall count for a
 given stream of deletes scales as (1 - f) / f: 2.3x as many at f = 0.3, 9x at
-f = 0.1. The trade is the owner's to make (a decision card was posted on
-2026-12-14); until then the default stays 0.5. Taking compaction off the
+f = 0.1. The trade was put to the owner on 2026-12-14. **Answer: keep 0.5.** Taking compaction off the
 writer thread would change the trade and is not in phase 3.
