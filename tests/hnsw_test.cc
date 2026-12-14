@@ -96,6 +96,40 @@ TEST(HnswGraphTest, ListsRespectCapacityAndLevels) {
   EXPECT_TRUE(fresh.LoadGraph(img));
 }
 
+// 3.4a regression: compaction's one-hop repair must not thin the graph. The
+// first version re-ran SELECT over every list that lost a neighbour, which
+// re-pruned the back-links a build keeps; on SIFT 200k with 10% deleted the
+// mean layer-0 degree fell from 20.3 to 14.7 and recall@10 at ef 64 from
+// 0.985 to 0.971 (a fresh build of the survivors: 0.983).
+TEST(HnswGraphTest, CompactionKeepsDegreeAndListInvariants) {
+  VectorTable t(kDim, Metric::kL2, HnswParams{.m = 8, .ef_construction = 64});
+  const uint64_t n = 4000;
+  for (uint64_t i = 0; i < n; ++i) t.Upsert(i + 1, i, Clustered(4, i), {});
+  const double before = t.Read().graph()->MeanDegree(0);
+  std::mt19937_64 rng(9);
+  uint64_t lsn = n;
+  for (uint64_t i = 0; i < n; ++i)
+    if (rng() % 10 == 0) t.Remove(++lsn, i);
+  t.Compact();
+  const Snapshot snap = t.Read();
+  const double after = snap.graph()->MeanDegree(0);
+  EXPECT_GE(after, 0.95 * before) << "mean layer-0 degree " << before << " -> " << after;
+  const GraphImage img = VectorTable::GraphImageOf(snap);
+  ASSERT_EQ(img.size(), snap.size());
+  for (uint32_t v = 0; v < img.size(); ++v)
+    for (int lc = 0; lc <= img.level[v]; ++lc) {
+      const uint32_t* l = img.List(v, lc);
+      ASSERT_LE(l[0], lc == 0 ? 16u : 8u);
+      std::set<uint32_t> seen;
+      for (uint32_t i = 1; i <= l[0]; ++i) {
+        ASSERT_LT(l[i], img.size());
+        EXPECT_NE(l[i], v) << "self loop";
+        EXPECT_GE(img.level[l[i]], lc) << "neighbour not on this layer";
+        EXPECT_TRUE(seen.insert(l[i]).second) << "duplicate neighbour";
+      }
+    }
+}
+
 class HnswStoreTest : public ::testing::Test {
  protected:
   fs::path dir_;

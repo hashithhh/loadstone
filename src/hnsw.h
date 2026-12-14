@@ -176,6 +176,19 @@ class HnswGraph {
 
   // ---- any thread -------------------------------------------------------------
 
+  // Mean out-degree on layer lc over nodes that reach it (diagnostics, 3.4a).
+  double MeanDegree(int lc) const {
+    uint64_t sum = 0, cnt = 0;
+    std::vector<uint32_t> list;
+    for (uint32_t v = 0; v < size(); ++v) {
+      if (Level(v) < lc) continue;
+      ReadList(v, lc, &list);
+      sum += list.size();
+      ++cnt;
+    }
+    return cnt ? double(sum) / double(cnt) : 0.0;
+  }
+
   // Alg. 5. Returns up to k (distance, node) pairs for which live(node) holds,
   // nearest first. ef is raised to k if smaller.
   template <class Live>
@@ -246,19 +259,28 @@ class HnswGraph {
           for (size_t i = 0; i < list.size(); ++i) dst[1 + i] = remap[list[i]];
           continue;
         }
+        // Keep every surviving neighbour: each was accepted once (by SELECT or
+        // as a back-link) and is still a valid edge. Re-running SELECT over
+        // the whole list here re-prunes the back-links that a build adds on
+        // top of SELECT's choices, and with 10% deleted ~88% of layer-0 lists
+        // lose something, so the graph thins out (3.4a: mean layer-0 degree
+        // 20.3 -> 14.7, recall@10 at ef 64 0.985 -> 0.971 on 200k).
+        // Only the freed places are refilled, from the dropped nodes' kept
+        // neighbours: first by the same heuristic, seeded with the survivors,
+        // then nearest-first up to the list's old length.
+        chosen.clear();
+        for (uint32_t u : list)
+          if (kept(u)) chosen.push_back(u);
+        const uint32_t want = std::min<uint32_t>(static_cast<uint32_t>(list.size()), Cap(lc));
         cand.clear();
         const float* qv = Vec(v);
-        for (uint32_t u : list)
-          if (kept(u)) cand.push_back({Dist(qv, u), u});
-        for (uint32_t w : extra) cand.push_back({Dist(qv, w), w});
+        std::sort(extra.begin(), extra.end());
+        extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+        for (uint32_t w : extra)
+          if (std::find(chosen.begin(), chosen.end(), w) == chosen.end()) cand.push_back({Dist(qv, w), w});
         std::sort(cand.begin(), cand.end());
-        cand.erase(std::unique(cand.begin(), cand.end(),
-                               [](const Cand& a, const Cand& b) { return a.second == b.second; }),
-                   cand.end());
-        // unique() only merges neighbours; equal ids with equal distances are
-        // adjacent after the sort, which is all that matters here.
         if (cand.size() > p_.ef_construction) cand.resize(p_.ef_construction);
-        Select(qv, cand, Cap(lc), &chosen);
+        Fill(cand, want, &chosen);
         dst[0] = static_cast<uint32_t>(chosen.size());
         for (size_t i = 0; i < chosen.size(); ++i) dst[1 + i] = remap[chosen[i]];
       }
@@ -439,6 +461,32 @@ class HnswGraph {
       }
       if (good) out->push_back(e.second);
     }
+  }
+
+  // Repair fill for Consolidate: adds candidates (sorted nearest first, none
+  // already in *out) to *out until it holds `want`. Pass 1 is the Alg. 4 test
+  // against everything already in *out; pass 2 takes the nearest of the rest
+  // (Alg. 4's keepPrunedConnections), so a repaired list keeps its length.
+  void Fill(const std::vector<Cand>& cand, uint32_t want, std::vector<uint32_t>* out) const {
+    if (out->size() >= want || cand.empty()) return;
+    std::vector<bool> taken(cand.size(), false);
+    if (p_.heuristic) {
+      for (size_t i = 0; i < cand.size() && out->size() < want; ++i) {
+        const float* ev = Vec(cand[i].second);
+        bool good = true;
+        for (uint32_t r : *out)
+          if (Dist(ev, r) < cand[i].first) {
+            good = false;
+            break;
+          }
+        if (good) {
+          out->push_back(cand[i].second);
+          taken[i] = true;
+        }
+      }
+    }
+    for (size_t i = 0; i < cand.size() && out->size() < want; ++i)
+      if (!taken[i]) out->push_back(cand[i].second);
   }
 
   // Alg. 1 lines 11-16: add `node` to e's list at lc; shrink if over capacity.

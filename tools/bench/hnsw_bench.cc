@@ -316,6 +316,8 @@ int CmdDeleted(const Args& a) {
     for (size_t i = 0; i < kill; ++i) t->Remove(++lsn, ids[i]);
     auto run = [&](const char* state) {
       const Snapshot snap = t->Read();
+      std::printf("| %.0f%% | %s: mean degree L0 %.2f, L1 %.2f | | | | | |\n", f * 100, state,
+                  snap.graph()->MeanDegree(0), snap.graph()->MeanDegree(1));
       const auto t0 = Clock::now();
       auto gt = ExactAll(snap, q, nq, 10, a.threads);
       std::fprintf(stderr, "  gt %.1f s\n", Ms(t0, Clock::now()) / 1000);
@@ -331,6 +333,18 @@ int CmdDeleted(const Args& a) {
     t->Compact();
     std::printf("| %.0f%% | compaction took %.1f s | | | | | |\n", f * 100, Ms(c0, Clock::now()) / 1000);
     run("compacted");
+    // Control: a fresh build over the survivors, inserted in the order
+    // compaction numbers them. What a perfect repair would match.
+    {
+      std::vector<bool> dead(n, false);
+      for (size_t i = 0; i < kill; ++i) dead[ids[i]] = true;
+      const auto r0 = Clock::now();
+      t = std::make_unique<VectorTable>(base.dim, Metric::kL2, HnswParams{m, efc, a.seed, true});
+      for (size_t i = 0; i < n; ++i)
+        if (!dead[i]) t->Upsert(i + 1, i, {base.row(i), base.dim}, {});
+      std::printf("| %.0f%% | rebuild took %.1f s | | | | | |\n", f * 100, Ms(r0, Clock::now()) / 1000);
+      run("rebuilt");
+    }
   }
   return 0;
 }
