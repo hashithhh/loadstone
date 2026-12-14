@@ -34,6 +34,8 @@ jobs:
         run: |
           cmake --preset killtest && cmake --build --preset killtest
           scripts/killtest.sh 100 "${{ github.run_number }}"
+      - name: D3, kill test with 4 concurrent readers + TSan + publish-before-write mutant
+        run: scripts/killtest-d3.sh 100 "${{ github.run_number }}" 4
       - uses: actions/upload-artifact@v5
         if: always()
         with:

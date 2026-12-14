@@ -3,10 +3,14 @@
   "configurePresets": [
     { "name": "base", "hidden": true, "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}" },
-    { "name": "debug",   "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
+    { "name": "debug",   "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LODESTONE_TEST_POINTS": "ON" } },
     { "name": "release", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
-    { "name": "asan",    "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LODESTONE_SANITIZER": "address" } },
-    { "name": "tsan",    "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LODESTONE_SANITIZER": "thread" } },
+    { "name": "asan",    "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LODESTONE_SANITIZER": "address", "LODESTONE_TEST_POINTS": "ON" } },
+    { "name": "tsan",    "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LODESTONE_SANITIZER": "thread", "LODESTONE_TEST_POINTS": "ON" } },
+    { "name": "mutant-publish-before-write", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LODESTONE_TEST_POINTS": "ON", "LODESTONE_MUTANT": "publish_before_write" } },
+    { "name": "tsan-mutant-publish-before-write", "inherits": "tsan",
+      "cacheVariables": { "LODESTONE_MUTANT": "publish_before_write" } },
     { "name": "killtest", "inherits": "base",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LODESTONE_TEST_POINTS": "ON" } },
     { "name": "mutant-skip-fsync", "inherits": "killtest",
@@ -21,7 +25,9 @@
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "killtest", "configurePreset": "killtest" },
     { "name": "mutant-skip-fsync", "configurePreset": "mutant-skip-fsync" },
-    { "name": "mutant-ack-before-flush", "configurePreset": "mutant-ack-before-flush" }
+    { "name": "mutant-ack-before-flush", "configurePreset": "mutant-ack-before-flush" },
+    { "name": "mutant-publish-before-write", "configurePreset": "mutant-publish-before-write" },
+    { "name": "tsan-mutant-publish-before-write", "configurePreset": "tsan-mutant-publish-before-write" }
   ],
   "testPresets": [
     { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },

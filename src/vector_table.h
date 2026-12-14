@@ -1,74 +1,417 @@
-// VectorTable: the in-memory source of truth. Slots are append-only; an
-// upsert tombstones the old slot and appends a new one, a delete tombstones.
-// Tombstoned slots are dropped when a snapshot is written and reloaded
-// (compaction proper is phase 2.2).
+// VectorTable: the in-memory source of truth, built for one writer and many
+// readers that never wait for it (phase 2.1, design note "Concurrency model").
 //
-// It is also the "row view" ExactTopK scans: rows(), live(), id(), vec().
-// Not thread-safe; the Store serialises access (phase 2 replaces this with
-// published chunks, see "Concurrency model" in the design).
+// Layout
+//   Slots live in chunks that never move: chunk k holds 2^k * 1024 slots, so a
+//   fixed array of chunk pointers covers every slot a process can address. A
+//   slot is written once, by the writer, before it is published, and is never
+//   rewritten. The only thing that changes in a published slot is its `death`
+//   LSN, which is an atomic.
+//
+//   slot fields   id, birth (LSN that created it), death (LSN that killed it,
+//                 kAlive while live), prev (older slot of the same id, or
+//                 kNoSlot), vector, metadata.
+//
+// Visibility (snapshot reads)
+//   A Version holds the chunks, an id -> newest-slot hash map, and the atomic
+//   `visible` LSN. The writer fills a slot, kills the old one, points the map at
+//   the new one, and only then stores `visible = L` with release. A reader loads
+//   `visible` once with acquire and calls that V. A slot is live for the reader
+//   iff birth <= V < death. Everything the writer did for LSNs <= V
+//   happens-before the reader's load, so the reader sees exactly the table as
+//   of LSN V: never a half-written vector, never an upsert's old and new slot
+//   both live, never neither.
+//
+//   The Store publishes LSN L only after the WAL record for L is durable, so a
+//   reader cannot see a write that a crash could still undo.
+//
+// Versions and reclamation
+//   When the id map fills up (and on compaction, phase 2.2) the writer builds a
+//   new Version aside and swaps the published shared_ptr. A reader keeps the
+//   Version it loaded alive until it drops its Snapshot; the old Version's
+//   `visible` is frozen at the swap, so the old map stays complete for it.
+//
+// Thread rules
+//   Writer methods (Upsert, Remove, Contains, Compact, ...) must be serialised
+//   by the caller (the Store's writer mutex). Read() and everything on a
+//   Snapshot may be called from any thread at any time, concurrently with the
+//   writer.
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <span>
-#include <unordered_map>
 #include <vector>
+
+#include "lodestone/mutants.h"
 
 namespace lodestone {
 
-class VectorTable {
+inline constexpr uint64_t kAlive = UINT64_MAX;   // death LSN of a slot nobody killed
+inline constexpr uint64_t kNoSlot = UINT64_MAX;  // "no slot" in prev and in the map
+
+// ---------------------------------------------------------------------------
+// SlotStore: the chunks. Shared by every Version until a compaction replaces it.
+// ---------------------------------------------------------------------------
+class SlotStore {
  public:
-  explicit VectorTable(uint32_t dim) : dim_(dim) {}
+  static constexpr unsigned kBaseBits = 10;  // chunk 0 holds 1024 slots
+  static constexpr size_t kMaxChunks = 40;   // 1024 * (2^40 - 1) slots: far past any RAM
+
+  struct Chunk {
+    Chunk(size_t n, uint32_t dim)
+        : ids(new uint64_t[n]),
+          birth(new uint64_t[n]),
+          prev(new uint64_t[n]),
+          death(new std::atomic<uint64_t>[n]),
+          meta(new std::vector<uint8_t>[n]),
+          vecs(new float[n * dim]()) {}
+    std::unique_ptr<uint64_t[]> ids, birth, prev;      // written once, before publication
+    std::unique_ptr<std::atomic<uint64_t>[]> death;    // the one field that changes later
+    std::unique_ptr<std::vector<uint8_t>[]> meta;      // written once, never freed early
+    std::unique_ptr<float[]> vecs;                     // slot * dim
+  };
+
+  explicit SlotStore(uint32_t dim) : dim_(dim) {}
+  ~SlotStore() {
+    for (auto& c : chunks_) delete c.load(std::memory_order_relaxed);
+  }
+  SlotStore(const SlotStore&) = delete;
+  SlotStore& operator=(const SlotStore&) = delete;
 
   uint32_t dim() const { return dim_; }
-  size_t size() const { return slot_of_.size(); }  // live entries
-  bool Contains(uint64_t id) const { return slot_of_.count(id) != 0; }
 
-  void Upsert(uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta) {
-    if (auto it = slot_of_.find(id); it != slot_of_.end()) Kill(it->second);
-    const size_t slot = ids_.size();
-    ids_.push_back(id);
-    live_.push_back(1);
-    vecs_.insert(vecs_.end(), vec.begin(), vec.end());
-    meta_.emplace_back(meta.begin(), meta.end());
-    slot_of_[id] = slot;
+  // slot -> (chunk, offset). Chunk k starts at slot 1024 * (2^k - 1).
+  static void Locate(uint64_t slot, size_t* chunk, size_t* off) {
+    const uint64_t t = (slot >> kBaseBits) + 1;
+    const unsigned k = static_cast<unsigned>(std::bit_width(t)) - 1;
+    *chunk = k;
+    *off = static_cast<size_t>(slot - (((uint64_t{1} << k) - 1) << kBaseBits));
   }
+  static size_t ChunkSlots(size_t k) { return size_t{1} << (kBaseBits + k); }
 
-  bool Remove(uint64_t id) {
-    auto it = slot_of_.find(id);
-    if (it == slot_of_.end()) return false;
-    Kill(it->second);
-    slot_of_.erase(it);
-    return true;
+  // Reader side. Acquire pairs with the release in Ensure(), so the chunk's
+  // allocation is visible; the slot contents are ordered by `rows`/`visible`.
+  const Chunk* chunk(size_t k) const { return chunks_[k].load(std::memory_order_acquire); }
+
+  // Writer side.
+  Chunk* mut(size_t k) { return chunks_[k].load(std::memory_order_relaxed); }
+  Chunk* Ensure(size_t k) {
+    Chunk* c = chunks_[k].load(std::memory_order_relaxed);
+    if (!c) {
+      c = new Chunk(ChunkSlots(k), dim_);
+      chunks_[k].store(c, std::memory_order_release);
+    }
+    return c;
   }
-
-  bool Get(uint64_t id, std::vector<float>* vec, std::vector<uint8_t>* meta) const {
-    auto it = slot_of_.find(id);
-    if (it == slot_of_.end()) return false;
-    const size_t s = it->second;
-    if (vec) vec->assign(this->vec(s), this->vec(s) + dim_);
-    if (meta) *meta = meta_[s];
-    return true;
-  }
-
-  // Row view (exact_index.h).
-  size_t rows() const { return ids_.size(); }
-  bool live(size_t slot) const { return live_[slot] != 0; }
-  uint64_t id(size_t slot) const { return ids_[slot]; }
-  const float* vec(size_t slot) const { return vecs_.data() + slot * dim_; }
-  std::span<const uint8_t> meta(size_t slot) const { return meta_[slot]; }
 
  private:
-  void Kill(size_t slot) {
-    live_[slot] = 0;
-    std::vector<uint8_t>().swap(meta_[slot]);
+  const uint32_t dim_;
+  std::array<std::atomic<Chunk*>, kMaxChunks> chunks_{};
+};
+
+// ---------------------------------------------------------------------------
+// IdMap: id -> newest slot. Open addressing, linear probing, one writer.
+// Keys are never removed (a removed id keeps pointing at its dead slot); the
+// map is rebuilt on growth and on compaction.
+// ---------------------------------------------------------------------------
+class IdMap {
+ public:
+  explicit IdMap(size_t capacity_pow2) : e_(new Entry[capacity_pow2]), mask_(capacity_pow2 - 1) {}
+
+  size_t capacity() const { return mask_ + 1; }
+  size_t used() const { return used_; }
+  // Writer: would inserting one new key push the load factor past 1/2?
+  bool FullFor(size_t new_keys) const { return 2 * (used_ + new_keys) > capacity(); }
+
+  // Any thread. Returns the newest slot of `id`, or kNoSlot.
+  uint64_t Find(uint64_t id) const {
+    for (size_t i = Hash(id) & mask_;; i = (i + 1) & mask_) {
+      // Acquire pairs with the release in Set(): if we see the slot, we see the key.
+      const uint64_t s1 = e_[i].slot1.load(std::memory_order_acquire);
+      if (s1 == 0) return kNoSlot;
+      if (e_[i].id.load(std::memory_order_relaxed) == id) return s1 - 1;
+    }
   }
 
-  uint32_t dim_;
-  std::vector<float> vecs_;  // slot * dim_
-  std::vector<uint64_t> ids_;
-  std::vector<uint8_t> live_;
-  std::vector<std::vector<uint8_t>> meta_;
-  std::unordered_map<uint64_t, size_t> slot_of_;
+  // Writer only. Caller checked FullFor(1) when the key may be new.
+  void Set(uint64_t id, uint64_t slot) {
+    for (size_t i = Hash(id) & mask_;; i = (i + 1) & mask_) {
+      const uint64_t s1 = e_[i].slot1.load(std::memory_order_relaxed);
+      if (s1 == 0) {
+        e_[i].id.store(id, std::memory_order_relaxed);
+        e_[i].slot1.store(slot + 1, std::memory_order_release);  // publishes the key too
+        ++used_;
+        return;
+      }
+      if (e_[i].id.load(std::memory_order_relaxed) == id) {
+        e_[i].slot1.store(slot + 1, std::memory_order_release);
+        return;
+      }
+    }
+  }
+
+  // Writer only: visit every (id, newest slot).
+  template <class F>
+  void ForEach(F&& f) const {
+    for (size_t i = 0; i <= mask_; ++i) {
+      const uint64_t s1 = e_[i].slot1.load(std::memory_order_relaxed);
+      if (s1) f(e_[i].id.load(std::memory_order_relaxed), s1 - 1);
+    }
+  }
+
+ private:
+  struct Entry {
+    std::atomic<uint64_t> id{0};
+    std::atomic<uint64_t> slot1{0};  // slot + 1; 0 = empty
+  };
+  static uint64_t Hash(uint64_t x) {  // splitmix64 finaliser
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+  }
+
+  std::unique_ptr<Entry[]> e_;
+  size_t mask_;
+  size_t used_ = 0;  // writer only
+};
+
+// ---------------------------------------------------------------------------
+// Version: what a reader pins. `rows`, `live` and `visible` are frozen once a
+// newer Version is published.
+// ---------------------------------------------------------------------------
+struct Version {
+  Version(std::shared_ptr<SlotStore> s, size_t map_capacity) : slots(std::move(s)), map(map_capacity) {}
+  std::shared_ptr<SlotStore> slots;
+  IdMap map;
+  std::atomic<uint64_t> rows{0};     // slots [0, rows) are fully written
+  std::atomic<uint64_t> live{0};     // live ids as of `visible`
+  std::atomic<uint64_t> visible{0};  // the LSN readers may see
+};
+
+// ---------------------------------------------------------------------------
+// Snapshot: a reader's consistent view as of one LSN. Also the "row view"
+// ExactTopK scans (rows/live/id/vec).
+// ---------------------------------------------------------------------------
+class Snapshot {
+ public:
+  explicit Snapshot(std::shared_ptr<const Version> v)
+      : v_(std::move(v)),
+        // Order matters: `visible` first (acquire), then `rows`. Every slot
+        // with birth <= lsn_ was counted in `rows` before `visible` was stored.
+        lsn_(v_->visible.load(std::memory_order_acquire)),
+        rows_(v_->rows.load(std::memory_order_acquire)),
+        live_(v_->live.load(std::memory_order_relaxed)),
+        slots_(v_->slots.get()) {}
+
+  uint64_t lsn() const { return lsn_; }
+  size_t size() const { return live_; }
+  uint32_t dim() const { return slots_->dim(); }
+
+  size_t rows() const { return rows_; }
+  bool live(size_t slot) const {
+    size_t k, o;
+    SlotStore::Locate(slot, &k, &o);
+    const SlotStore::Chunk* c = slots_->chunk(k);
+    // Relaxed is enough for `death`: if it was set at an LSN <= lsn_, that
+    // store happens-before our acquire of `visible`, so we cannot miss it.
+    return c->birth[o] <= lsn_ && c->death[o].load(std::memory_order_relaxed) > lsn_;
+  }
+  uint64_t id(size_t slot) const {
+    size_t o;
+    return At(slot, &o)->ids[o];
+  }
+  const float* vec(size_t slot) const {
+    size_t o;
+    return At(slot, &o)->vecs.get() + o * dim();
+  }
+  std::span<const uint8_t> meta(size_t slot) const {
+    size_t o;
+    return At(slot, &o)->meta[o];
+  }
+
+  // Point lookup as of lsn_: the map names the newest slot; walk back along
+  // `prev` to the one that existed at lsn_. Seeing a slot through the map
+  // (acquire) means its fields are visible too.
+  bool Get(uint64_t id, std::vector<float>* vec, std::vector<uint8_t>* meta) const {
+    for (uint64_t s = v_->map.Find(id); s != kNoSlot;) {
+      size_t k, o;
+      SlotStore::Locate(s, &k, &o);
+      const SlotStore::Chunk* c = slots_->chunk(k);
+      if (c->birth[o] > lsn_) {  // written after our snapshot
+        s = c->prev[o];
+        continue;
+      }
+      if (c->death[o].load(std::memory_order_relaxed) <= lsn_) return false;
+      if (vec) vec->assign(c->vecs.get() + o * dim(), c->vecs.get() + (o + 1) * dim());
+      if (meta) *meta = c->meta[o];
+      return true;
+    }
+    return false;
+  }
+
+ private:
+
+  const SlotStore::Chunk* At(size_t slot, size_t* off) const {
+    size_t k;
+    SlotStore::Locate(slot, &k, off);
+    return slots_->chunk(k);
+  }
+
+  std::shared_ptr<const Version> v_;  // keeps the chunks and the map alive
+  uint64_t lsn_;
+  size_t rows_;
+  size_t live_;
+  const SlotStore* slots_;
+};
+
+// ---------------------------------------------------------------------------
+// VectorTable
+// ---------------------------------------------------------------------------
+class VectorTable {
+ public:
+  explicit VectorTable(uint32_t dim) : dim_(dim) {
+    cur_ = std::make_shared<Version>(std::make_shared<SlotStore>(dim), kInitialMap);
+    published_.store(cur_, std::memory_order_release);
+  }
+
+  uint32_t dim() const { return dim_; }
+
+  // ---- readers: any thread ----
+  Snapshot Read() const { return Snapshot(published_.load(std::memory_order_acquire)); }
+
+  // ---- writer: serialised by the caller ----
+  bool Contains(uint64_t id) const { return LiveSlot(id) != kNoSlot; }
+  size_t size() const { return cur_->live.load(std::memory_order_relaxed); }
+  size_t rows() const { return cur_->rows.load(std::memory_order_relaxed); }
+  uint64_t lsn() const { return cur_->visible.load(std::memory_order_relaxed); }
+
+  // LSNs passed to Upsert/Remove must increase. Each call publishes `lsn`.
+  void Upsert(uint64_t lsn, uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta) {
+    const uint64_t old = cur_->map.Find(id);
+    if (old == kNoSlot && cur_->map.FullFor(1)) Grow();
+    Version& v = *cur_;
+    const uint64_t old_live = LiveSlot(id);
+
+    const uint64_t s = v.rows.load(std::memory_order_relaxed);
+    size_t k, o;
+    SlotStore::Locate(s, &k, &o);
+    SlotStore::Chunk* c = v.slots->Ensure(k);
+    c->ids[o] = id;
+    c->birth[o] = lsn;
+    c->prev[o] = old;
+    c->death[o].store(kAlive, std::memory_order_relaxed);
+    c->meta[o].assign(meta.begin(), meta.end());
+    if constexpr (!mutants::kPublishBeforeWrite) std::memcpy(c->vecs.get() + o * dim_, vec.data(), dim_ * sizeof(float));
+    v.rows.store(s + 1, std::memory_order_release);
+
+    if (old_live != kNoSlot) Death(old_live).store(lsn, std::memory_order_relaxed);
+    else v.live.store(v.live.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    v.map.Set(id, s);
+    v.visible.store(lsn, std::memory_order_release);  // the publication point
+    if constexpr (mutants::kPublishBeforeWrite) {
+      // Mutant (D3 mutation check): the vector lands after readers may see it.
+      std::memcpy(c->vecs.get() + o * dim_, vec.data(), dim_ * sizeof(float));
+    }
+  }
+
+  bool Remove(uint64_t lsn, uint64_t id) {
+    const uint64_t s = LiveSlot(id);
+    if (s == kNoSlot) return false;
+    Version& v = *cur_;
+    Death(s).store(lsn, std::memory_order_relaxed);
+    v.live.store(v.live.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
+    v.visible.store(lsn, std::memory_order_release);
+    return true;
+  }
+
+  // Publishes `lsn` without a change (end of recovery). Must not go backwards.
+  void PublishLsn(uint64_t lsn) { cur_->visible.store(lsn, std::memory_order_release); }
+
+  // Dead slots (tombstoned or replaced) still holding memory.
+  size_t dead() const { return rows() - size(); }
+
+  // Rebuilds the table from its live slots into fresh chunks and a fresh map,
+  // and publishes it. Readers still on the old Version keep it (and its
+  // memory) until they drop their Snapshot. Phase 2.2a.
+  void Compact() {
+    const Snapshot snap(cur_);  // writer's own view: everything published
+    size_t cap = kInitialMap;
+    while (2 * snap.size() > cap) cap *= 2;
+    auto nv = std::make_shared<Version>(std::make_shared<SlotStore>(dim_), cap);
+    uint64_t n = 0;
+    for (size_t s = 0; s < snap.rows(); ++s) {
+      if (!snap.live(s)) continue;
+      size_t k, o;
+      SlotStore::Locate(n, &k, &o);
+      SlotStore::Chunk* c = nv->slots->Ensure(k);
+      const uint64_t id = snap.id(s);
+      c->ids[o] = id;
+      c->birth[o] = BirthOf(s);
+      c->prev[o] = kNoSlot;
+      c->death[o].store(kAlive, std::memory_order_relaxed);
+      auto m = snap.meta(s);
+      c->meta[o].assign(m.begin(), m.end());
+      std::memcpy(c->vecs.get() + o * dim_, snap.vec(s), dim_ * sizeof(float));
+      nv->map.Set(id, n);
+      ++n;
+    }
+    nv->rows.store(n, std::memory_order_relaxed);
+    nv->live.store(n, std::memory_order_relaxed);
+    nv->visible.store(snap.lsn(), std::memory_order_relaxed);
+    Publish(std::move(nv));
+  }
+
+  // Number of Versions published so far (map growths + compactions). Tests.
+  uint64_t versions() const { return versions_; }
+
+ private:
+  static constexpr size_t kInitialMap = 1024;
+
+  std::atomic<uint64_t>& Death(uint64_t s) {
+    size_t k, o;
+    SlotStore::Locate(s, &k, &o);
+    return cur_->slots->mut(k)->death[o];
+  }
+  uint64_t BirthOf(uint64_t s) const {
+    size_t k, o;
+    SlotStore::Locate(s, &k, &o);
+    return cur_->slots->chunk(k)->birth[o];
+  }
+  // Writer: the newest slot of `id` if it is live now, else kNoSlot.
+  uint64_t LiveSlot(uint64_t id) const {
+    const uint64_t s = cur_->map.Find(id);
+    if (s == kNoSlot) return kNoSlot;
+    size_t k, o;
+    SlotStore::Locate(s, &k, &o);
+    return cur_->slots->chunk(k)->death[o].load(std::memory_order_relaxed) == kAlive ? s : kNoSlot;
+  }
+
+  // The map is at half load: new Version, same chunks, map twice the size.
+  void Grow() {
+    auto nv = std::make_shared<Version>(cur_->slots, cur_->map.capacity() * 2);
+    cur_->map.ForEach([&](uint64_t id, uint64_t s) { nv->map.Set(id, s); });
+    nv->rows.store(cur_->rows.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    nv->live.store(cur_->live.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    nv->visible.store(cur_->visible.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    Publish(std::move(nv));
+  }
+
+  void Publish(std::shared_ptr<Version> nv) {
+    cur_ = std::move(nv);
+    // Release: a reader that loads this pointer sees the Version fully built.
+    published_.store(cur_, std::memory_order_release);
+    ++versions_;
+  }
+
+  const uint32_t dim_;
+  std::shared_ptr<Version> cur_;                         // writer's handle
+  std::atomic<std::shared_ptr<const Version>> published_;  // readers' handle
+  uint64_t versions_ = 0;
 };
 
 }  // namespace lodestone

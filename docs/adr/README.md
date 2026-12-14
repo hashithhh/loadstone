@@ -18,3 +18,6 @@ release, backed by a measurement where it can be.
 | [010](010-flush-policy.md) | One `fdatasync` per write in phase 1; group commit later (OD-1) | Accepted for phase 1 |
 | [011](011-checkpoint-trigger.md) | Automatic checkpoint every 64 MiB of WAL (OD-6) | Accepted |
 | [012](012-record-platform.md) | Every D1/D2 number carries its platform (OD-8) | Accepted |
+| [013](013-snapshot-reads.md) | One writer; snapshot reads that never wait for it | Accepted |
+| [014](014-compaction-trigger.md) | Compact when half the slots are dead | Accepted, provisional until 3.4a |
+| [015](015-hnsw-concurrency.md) | HNSW concurrency: lean to single-writer atomic neighbour lists (OD-4) | Proposed |

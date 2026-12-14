@@ -14,7 +14,9 @@ add_executable(lodestone_tests
   exact_index_test.cc
   recovery_test.cc
   store_test.cc
+  concurrency_test.cc
+  vector_table_test.cc
 )
 target_link_libraries(lodestone_tests PRIVATE lodestone GTest::gtest_main)
-target_include_directories(lodestone_tests PRIVATE ${CMAKE_SOURCE_DIR}/tools/common)
+target_include_directories(lodestone_tests PRIVATE ${CMAKE_SOURCE_DIR}/tools/common ${CMAKE_SOURCE_DIR}/src)
 gtest_discover_tests(lodestone_tests DISCOVERY_TIMEOUT 30)
