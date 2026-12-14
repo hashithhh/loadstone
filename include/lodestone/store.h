@@ -72,10 +72,26 @@ struct Options {
   // compact_min_dead of them (0 = only on Compact()). Provisional; ADR-014.
   double compact_dead_fraction = 0.5;
   uint64_t compact_min_dead = 4096;
+  // HNSW (phase 3). hnsw_m = 0 turns the graph off and Search scans exactly.
+  // Mmax0 = 2 * hnsw_m. Defaults from the OD-2 sweep; ADR-016.
+  uint32_t hnsw_m = 16;
+  uint32_t hnsw_ef_construction = 200;
+  uint64_t hnsw_seed = 0x4c6f6465;  // level draws
 };
 
 struct SearchParams {
-  uint32_t ef = 64;  // ignored by the exact index; used by HNSW in phase 3
+  uint32_t ef = 64;    // HNSW candidate list size; raised to k if smaller (ADR-016)
+  bool exact = false;  // brute-force scan instead of HNSW (ground truth, tests)
+};
+
+// What Open() did with the index. For tests and the D2 recovery bench.
+struct IndexStats {
+  bool loaded_from_file = false;  // index/<lsn>.hnsw matched the snapshot and was used
+  std::string rejected;           // why an index file present was not used ("" = none rejected)
+  uint64_t nodes_rebuilt = 0;     // nodes inserted one by one at Open (no usable file)
+  uint64_t nodes_replayed = 0;    // nodes inserted while replaying the WAL tail
+  double load_ms = 0;             // reading + loading the file
+  double rebuild_ms = 0;          // rebuilding without a file
 };
 
 struct Hit {
@@ -122,6 +138,8 @@ class Store {
   virtual Status ForEachId(const std::function<void(uint64_t id)>& fn) const = 0;
 
   virtual uint64_t Size() const = 0;  // live entries
+
+  virtual IndexStats OpenIndexStats() const = 0;
 
   virtual Status Checkpoint() = 0;
 

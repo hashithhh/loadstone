@@ -1,7 +1,7 @@
 # Lodestone
 
 A vector store written from scratch in C++: write-ahead log, crash recovery,
-and (later) HNSW search. No RocksDB, hnswlib or FAISS underneath; those are
+and HNSW search. No RocksDB, hnswlib or FAISS underneath; those are
 the baselines it is measured against.
 
 ## Kill-test result
@@ -40,10 +40,25 @@ that publishes a vector before writing it passes those value checks but fails
 under ThreadSanitizer (8/10 trials), so CI runs both. Details:
 [docs/measurements/d3-2026-12-13.md](docs/measurements/d3-2026-12-13.md).
 
-> **Status:** phase 1 (storage, WAL, crash recovery, exact search) and phase 2
-> (concurrent readers, compaction, background checkpoint) done. Next: HNSW
-> (phase 3). Expect Lodestone to
-> be slower than hnswlib and FAISS; it will never claim otherwise.
+## HNSW search (D4)
+
+**Recall@10 = 0.963 at ef 64 on SIFT1M** (M 16, ef_construction 200), p50
+188 µs on one thread of a Ryzen 7 7735HS laptop. The graph is built from the
+paper (Malkov & Yashunin), not from hnswlib. Readers never wait for the
+writer: neighbour lists are fixed-size arrays of atomics (ADR-015), and under
+a concurrent writer inserting 500k vectors no search pass scored below the
+quiesced graph. After deleting 10/30/50% and compacting, recall at ef 64 is
+0.963/0.964/0.964, within 0.002 to 0.007 of a graph rebuilt from scratch over
+the survivors. With the index file saved at checkpoint, a 100k store opens in
+0.16 s instead of 56 s of graph rebuild (cloud VM numbers). Details:
+[d4](docs/measurements/d4-2026-12-14.md),
+[3.4a](docs/measurements/3.4a-2026-12-14-cloud.md),
+[D2 with the index](docs/measurements/d2-index-2026-12-14-cloud.md).
+
+> **Status:** phases 1 to 3 done (storage, WAL, crash recovery, concurrent
+> readers, compaction, HNSW). Next: phase 4, the comparison with hnswlib and
+> FAISS on the same machine (D5). Expect Lodestone to be slower than both; it
+> will never claim otherwise.
 
 ## Build and test
 
@@ -75,10 +90,13 @@ byte for byte, each confirmed delete stayed deleted, and nothing was invented.
 | `src/store.cc`, `wal.cc`, `format.cc`, `io.cc` | Store, WAL, on-disk format, file I/O helpers |
 | `src/crc32c.cc` | CRC32C (Castagnoli) |
 | `include/lodestone/exact_index.h` | Brute-force top-k, the ground truth for HNSW recall |
+| `src/hnsw.h` | HNSW graph: build, search, compaction repair |
+| `tools/bench/hnsw_bench.cc` | SIFT1M recall/latency, deletes, concurrent writer |
 | `tests/` | Unit tests, including torn-record and bit-flip recovery tests |
 | `tools/killtest/` | Kill-test runner and the child process it kills |
 | `tools/bench/bench_fsync.cc` | fsync / fdatasync / group-commit cost, for the flush-policy ADR |
 | `scripts/d2-recovery.sh` | D2: recovery time by WAL size |
+| `scripts/d2-index.sh` | D2: open time with the index file vs rebuilding it |
 | `docs/adr/` | Decisions |
 
 ## License

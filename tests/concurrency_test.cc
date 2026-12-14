@@ -239,7 +239,13 @@ StressResult RunStress(const StressConfig& cfg, Violations* bad) {
       const uint64_t live = hi - lo;
       const double u = std::uniform_real_distribution<>(0, 1)(rng);
       Status ws;
-      if (live < kMinLive || (live < kMaxLive && u < 0.40)) {
+      if (cfg.compact && r.writes % 50 == 49) {
+        // Every 50th op, not a coin flip: at p = 0.003 per op, a slow run
+        // (ASan on a CI runner: 337 ops in 1.5 s, 2026-12-14) made no
+        // explicit compaction 36% of the time and the test failed.
+        ws = st->Compact();
+        ++r.compactions;
+      } else if (live < kMinLive || (live < kMaxLive && u < 0.40)) {
         auto p = testing::MakePayload(kSeed, hi, cfg.dim);
         ws = st->Insert(hi, p.vec, p.meta);
         hi_hint.store(++hi, std::memory_order_relaxed);
@@ -249,9 +255,6 @@ StressResult RunStress(const StressConfig& cfg, Violations* bad) {
         const uint64_t id = lo + rng() % live;  // upsert: same bytes, new slot
         auto p = testing::MakePayload(kSeed, id, cfg.dim);
         ws = st->Insert(id, p.vec, p.meta);
-      } else if (cfg.compact && u < 0.998) {
-        ws = st->Compact();
-        ++r.compactions;
       } else {
         ws = st->Checkpoint();
         ++r.checkpoints;
@@ -293,8 +296,8 @@ StressResult RunStress(const StressConfig& cfg, Violations* bad) {
           for (auto& h : out) ids.push_back(h.id);
           std::sort(ids.begin(), ids.end());
           if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) bad->Add("duplicate id in top-10");
-        } else if (what == 4) {  // everything, via Search
-          if (!st->Search(q, kMaxLive + 16, {}, &out).ok()) bad->Add("search failed");
+        } else if (what == 4) {  // everything, via the exact scan (HNSW need not reach every node)
+          if (!st->Search(q, kMaxLive + 16, {.ef = 64, .exact = true}, &out).ok()) bad->Add("search failed");
           check_hits(q, out);
           std::vector<uint64_t> ids;
           for (auto& h : out) ids.push_back(h.id);

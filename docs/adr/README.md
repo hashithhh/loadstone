@@ -19,5 +19,8 @@ release, backed by a measurement where it can be.
 | [011](011-checkpoint-trigger.md) | Automatic checkpoint every 64 MiB of WAL (OD-6) | Accepted |
 | [012](012-record-platform.md) | Every D1/D2 number carries its platform (OD-8) | Accepted |
 | [013](013-snapshot-reads.md) | One writer; snapshot reads that never wait for it | Accepted |
-| [014](014-compaction-trigger.md) | Compact when half the slots are dead | Accepted, provisional until 3.4a |
-| [015](015-hnsw-concurrency.md) | HNSW concurrency: lean to single-writer atomic neighbour lists (OD-4) | Proposed |
+| [014](014-compaction-trigger.md) | Compact when half the slots are dead | Accepted; 3.4a measured, threshold choice open |
+| [015](015-hnsw-concurrency.md) | HNSW concurrency: single-writer atomic neighbour lists (OD-4) | Accepted |
+| [016](016-hnsw-parameters.md) | HNSW rules and parameters: M 16, ef_construction 200, ef 64 (OD-2) | Accepted |
+| [017](017-index-file.md) | The index file is derived; a bad one means rebuild | Accepted |
+| [018](018-simd-distance.md) | AVX2+FMA distance kernel chosen at runtime (OD-9) | Accepted |

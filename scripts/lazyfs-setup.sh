@@ -17,6 +17,15 @@ git -C "$DEST" fetch -q origin && git -C "$DEST" checkout -q "$REF"
 echo "LazyFS at $(git -C "$DEST" rev-parse --short HEAD)"
 # LazyFS's toml dependency declares cmake_minimum_required < 3.5, which CMake 4 rejects.
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
-(cd "$DEST/libs/libpcache" && ./build.sh)
+# LAZYFS_SPDLOG_FROM_GIT=1: fetch spdlog with git instead of the archive URL
+# libpcache's CMakeLists uses (that URL is blocked in some sandboxes, e.g. the
+# cloud container used on 2026-12-14). Same tag, v1.10.0.
+if [[ "${LAZYFS_SPDLOG_FROM_GIT:-0}" == 1 ]]; then
+  SP="$DEST/libs/libpcache/build/_deps/spdlog-src"
+  [[ -d "$SP/.git" ]] || git clone -q --depth 1 -b v1.10.0 https://github.com/gabime/spdlog "$SP"
+  (cd "$DEST/libs/libpcache/build" && cmake .. -DFETCHCONTENT_SOURCE_DIR_SPDLOG="$SP" && cmake --build .)
+else
+  (cd "$DEST/libs/libpcache" && ./build.sh)
+fi
 (cd "$DEST/lazyfs" && ./build.sh)
 echo "built: $DEST/lazyfs/build/lazyfs"

@@ -1,0 +1,11 @@
+kernel: avx2+fma | threads(gt): 14 | compiler: g++ 15.2.0 | NDEBUG
+SIFT: 1000000 base, 10000 queries, M 16, efc 200
+| deleted | state | ef | recall@10 | p50 µs | p95 µs | QPS |
+|---|---|---|---|---|---|---|
+| 10% | tombstoned | 32 | 0.9117 | 117 | 151 | 8462 |
+| 10% | tombstoned | 64 | 0.9682 | 209 | 260 | 4847 |
+| 10% | tombstoned | 128 | 0.9914 | 378 | 467 | 2709 |
+| 10% | compaction took 12.0 s | | | | | |
+| 10% | compacted | 32 | 0.8746 | 95 | 127 | 10421 |
+| 10% | compacted | 64 | 0.9503 | 166 | 212 | 6064 |
+| 10% | compacted | 128 | 0.9852 | 303 | 385 | 3358 |

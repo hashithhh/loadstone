@@ -1,0 +1,7 @@
+kernel: scalar | threads(gt): 16 | compiler: g++ 15.2.0 | NDEBUG
+SIFT: 1000000 base, 10000 queries
+| M | efc | build s | peak RSS MiB | ef | recall@10 | p50 µs | p95 µs | QPS |
+|---|---|---|---|---|---|---|---|---|
+ground truth: published sift_groundtruth.ivecs (checked against the exact index by `gt`)
+| 16 | 200 | 706.9 | 1260 | 64 | 0.9630 | 324 | 406 | 3155 |
+| 16 | 200 | 706.9 | 1260 | 128 | 0.9894 | 581 | 716 | 1783 |

@@ -1,0 +1,31 @@
+kernel: avx2+fma | threads(gt): 2 | compiler: g++ 13.3.0 | NDEBUG
+  built 100000 (28 s)
+  built 200000 (75 s)
+  built 300000 (128 s)
+  built 400000 (188 s)
+  built 500000 (246 s)
+  built 600000 (308 s)
+  built 700000 (370 s)
+  built 800000 (435 s)
+  built 900000 (500 s)
+  built 1000000 (570 s)
+  gt 295.0 s
+SIFT: 1000000 base, 10000 queries, M 16, efc 200
+| deleted | state | ef | recall@10 | p50 µs | p95 µs | QPS |
+|---|---|---|---|---|---|---|
+| 50% | tombstoned: mean degree L0 21.11, L1 13.76 | | | | | |
+| 50% | tombstoned | 32 | 0.9469 | 241 | 329 | 4083 |
+| 50% | tombstoned | 64 | 0.9843 | 442 | 587 | 2243 |
+| 50% | tombstoned | 128 | 0.9961 | 843 | 1181 | 1170 |
+  gt 161.0 s
+| 50% | compaction took 24.9 s | | | | | |
+| 50% | compacted: mean degree L0 21.12, L1 13.77 | | | | | |
+| 50% | compacted | 32 | 0.9018 | 135 | 209 | 6991 |
+| 50% | compacted | 64 | 0.9635 | 248 | 367 | 3891 |
+| 50% | compacted | 128 | 0.9894 | 455 | 722 | 2132 |
+  gt 161.5 s
+| 50% | rebuild took 270.1 s | | | | | |
+| 50% | rebuilt: mean degree L0 21.04, L1 13.49 | | | | | |
+| 50% | rebuilt | 32 | 0.9128 | 134 | 227 | 6746 |
+| 50% | rebuilt | 64 | 0.9702 | 241 | 411 | 3819 |
+| 50% | rebuilt | 128 | 0.9925 | 443 | 662 | 2192 |

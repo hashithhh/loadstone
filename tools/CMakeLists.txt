@@ -10,3 +10,7 @@ add_executable(lodestone_bench_fsync bench/bench_fsync.cc)
 add_executable(lodestone_recovery_bench bench/recovery_bench.cc)
 target_link_libraries(lodestone_recovery_bench PRIVATE lodestone)
 target_include_directories(lodestone_recovery_bench PRIVATE common)
+
+add_executable(lodestone_hnsw_bench bench/hnsw_bench.cc)
+target_link_libraries(lodestone_hnsw_bench PRIVATE lodestone)
+target_include_directories(lodestone_hnsw_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)

@@ -1,0 +1,12 @@
+kernel: avx2+fma | threads(gt): 2 | compiler: g++ 13.3.0 | NDEBUG
+  built 100000 (27 s)
+  built 200000 (76 s)
+  built 300000 (132 s)
+  built 400000 (196 s)
+  built 500000 (264 s)
+SIFT: first 500000 indexed, 500000 inserted concurrently, 10000 queries, M 16 efc 200 ef 64
+| phase | passes | recall@10 (min..max) | p50 µs | p95 µs |
+|---|---|---|---|---|
+| quiesced, 500000 nodes | 3 | 0.9730..0.9730 | 240 | 395 |
+| during 500000 inserts | 103 | 0.9731..0.9862 | 312 | 555 |
+| after, 1000000 nodes (filter: first 500000) | 3 | 0.9864..0.9864 | 442 | 673 |

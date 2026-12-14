@@ -20,7 +20,7 @@ for n in $SIZES; do
   bytes=$(du -sb "$d" | cut -f1)
   times=()
   for _ in 1 2 3; do
-    read -r ms size < <("$BIN" open "$d" "$DIM")
+    read -r ms size _ < <("$BIN" open "$d" "$DIM")
     [[ "$size" == "$n" ]] || { echo "recovered $size of $n records" >&2; exit 1; }
     times+=("$ms")
   done

@@ -38,6 +38,7 @@
 //   writer.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -47,72 +48,11 @@
 #include <span>
 #include <vector>
 
+#include "hnsw.h"
 #include "lodestone/mutants.h"
+#include "slot_store.h"
 
 namespace lodestone {
-
-inline constexpr uint64_t kAlive = UINT64_MAX;   // death LSN of a slot nobody killed
-inline constexpr uint64_t kNoSlot = UINT64_MAX;  // "no slot" in prev and in the map
-
-// ---------------------------------------------------------------------------
-// SlotStore: the chunks. Shared by every Version until a compaction replaces it.
-// ---------------------------------------------------------------------------
-class SlotStore {
- public:
-  static constexpr unsigned kBaseBits = 10;  // chunk 0 holds 1024 slots
-  static constexpr size_t kMaxChunks = 40;   // 1024 * (2^40 - 1) slots: far past any RAM
-
-  struct Chunk {
-    Chunk(size_t n, uint32_t dim)
-        : ids(new uint64_t[n]),
-          birth(new uint64_t[n]),
-          prev(new uint64_t[n]),
-          death(new std::atomic<uint64_t>[n]),
-          meta(new std::vector<uint8_t>[n]),
-          vecs(new float[n * dim]()) {}
-    std::unique_ptr<uint64_t[]> ids, birth, prev;      // written once, before publication
-    std::unique_ptr<std::atomic<uint64_t>[]> death;    // the one field that changes later
-    std::unique_ptr<std::vector<uint8_t>[]> meta;      // written once, never freed early
-    std::unique_ptr<float[]> vecs;                     // slot * dim
-  };
-
-  explicit SlotStore(uint32_t dim) : dim_(dim) {}
-  ~SlotStore() {
-    for (auto& c : chunks_) delete c.load(std::memory_order_relaxed);
-  }
-  SlotStore(const SlotStore&) = delete;
-  SlotStore& operator=(const SlotStore&) = delete;
-
-  uint32_t dim() const { return dim_; }
-
-  // slot -> (chunk, offset). Chunk k starts at slot 1024 * (2^k - 1).
-  static void Locate(uint64_t slot, size_t* chunk, size_t* off) {
-    const uint64_t t = (slot >> kBaseBits) + 1;
-    const unsigned k = static_cast<unsigned>(std::bit_width(t)) - 1;
-    *chunk = k;
-    *off = static_cast<size_t>(slot - (((uint64_t{1} << k) - 1) << kBaseBits));
-  }
-  static size_t ChunkSlots(size_t k) { return size_t{1} << (kBaseBits + k); }
-
-  // Reader side. Acquire pairs with the release in Ensure(), so the chunk's
-  // allocation is visible; the slot contents are ordered by `rows`/`visible`.
-  const Chunk* chunk(size_t k) const { return chunks_[k].load(std::memory_order_acquire); }
-
-  // Writer side.
-  Chunk* mut(size_t k) { return chunks_[k].load(std::memory_order_relaxed); }
-  Chunk* Ensure(size_t k) {
-    Chunk* c = chunks_[k].load(std::memory_order_relaxed);
-    if (!c) {
-      c = new Chunk(ChunkSlots(k), dim_);
-      chunks_[k].store(c, std::memory_order_release);
-    }
-    return c;
-  }
-
- private:
-  const uint32_t dim_;
-  std::array<std::atomic<Chunk*>, kMaxChunks> chunks_{};
-};
 
 // ---------------------------------------------------------------------------
 // IdMap: id -> newest slot. Open addressing, linear probing, one writer.
@@ -187,6 +127,7 @@ class IdMap {
 struct Version {
   Version(std::shared_ptr<SlotStore> s, size_t map_capacity) : slots(std::move(s)), map(map_capacity) {}
   std::shared_ptr<SlotStore> slots;
+  std::shared_ptr<HnswGraph> graph;  // over `slots`; null when HNSW is off. Shared like `slots`.
   IdMap map;
   std::atomic<uint64_t> rows{0};     // slots [0, rows) are fully written
   std::atomic<uint64_t> live{0};     // live ids as of `visible`
@@ -210,6 +151,7 @@ class Snapshot {
 
   uint64_t lsn() const { return lsn_; }
   size_t size() const { return live_; }
+  const HnswGraph* graph() const { return v_->graph.get(); }
   uint32_t dim() const { return slots_->dim(); }
 
   size_t rows() const { return rows_; }
@@ -269,17 +211,37 @@ class Snapshot {
   const SlotStore* slots_;
 };
 
+// Approximate top-k over a reader's view (phase 3.2). Same contract as
+// ExactTopK: only slots live in `snap`, nearest first, ties by smaller id.
+// The graph may hold nodes born after snap.lsn() or already dead; they route
+// the search but are never returned. Requires snap.graph().
+inline std::vector<Hit> HnswTopK(const Snapshot& snap, std::span<const float> query, uint32_t k, uint32_t ef) {
+  thread_local std::vector<HnswGraph::Cand> found;
+  snap.graph()->Search(query.data(), k, ef, [&snap](uint32_t node) { return snap.live(node); }, &found);
+  std::vector<Hit> out;
+  out.reserve(found.size());
+  for (const auto& c : found) out.push_back({snap.id(c.second), c.first});
+  std::sort(out.begin(), out.end(), detail::Better);
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // VectorTable
 // ---------------------------------------------------------------------------
 class VectorTable {
  public:
-  explicit VectorTable(uint32_t dim) : dim_(dim) {
+  // hnsw.m == 0: no graph (Search falls back to the exact scan).
+  explicit VectorTable(uint32_t dim, Metric metric = Metric::kL2, HnswParams hnsw = {})
+      : dim_(dim), metric_(metric), hnsw_(hnsw) {
     cur_ = std::make_shared<Version>(std::make_shared<SlotStore>(dim), kInitialMap);
+    if (hnsw_.m) cur_->graph = std::make_shared<HnswGraph>(cur_->slots.get(), metric_, hnsw_);
     published_.store(cur_, std::memory_order_release);
   }
 
   uint32_t dim() const { return dim_; }
+  bool has_graph() const { return hnsw_.m != 0; }
+  // Slots not yet in the graph (recovery loads a snapshot with index = false).
+  size_t unindexed() const { return cur_->graph ? rows() - cur_->graph->size() : 0; }
 
   // ---- readers: any thread ----
   Snapshot Read() const { return Snapshot(published_.load(std::memory_order_acquire)); }
@@ -291,7 +253,10 @@ class VectorTable {
   uint64_t lsn() const { return cur_->visible.load(std::memory_order_relaxed); }
 
   // LSNs passed to Upsert/Remove must increase. Each call publishes `lsn`.
-  void Upsert(uint64_t lsn, uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta) {
+  // index = false leaves the slot out of the graph; only recovery does that,
+  // and it then calls LoadGraph() or IndexRemaining() before any indexed write.
+  void Upsert(uint64_t lsn, uint64_t id, std::span<const float> vec, std::span<const uint8_t> meta,
+              bool index = true) {
     const uint64_t old = cur_->map.Find(id);
     if (old == kNoSlot && cur_->map.FullFor(1)) Grow();
     Version& v = *cur_;
@@ -311,6 +276,8 @@ class VectorTable {
 
     if (old_live != kNoSlot) Death(old_live).store(lsn, std::memory_order_relaxed);
     else v.live.store(v.live.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    // Into the graph before `visible` moves, so a reader at this LSN can find it.
+    if (index && v.graph) v.graph->Insert(static_cast<uint32_t>(s));
     v.map.Set(id, s);
     v.visible.store(lsn, std::memory_order_release);  // the publication point
     if constexpr (mutants::kPublishBeforeWrite) {
@@ -327,6 +294,28 @@ class VectorTable {
     v.live.store(v.live.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
     v.visible.store(lsn, std::memory_order_release);
     return true;
+  }
+
+  // Writer: inserts the slots that Upsert(index = false) left out, in order.
+  void IndexRemaining() {
+    if (!cur_->graph) return;
+    for (size_t s = cur_->graph->size(); s < rows(); ++s) cur_->graph->Insert(static_cast<uint32_t>(s));
+  }
+  // Writer: replaces the graph with an image built over slots 0..rows()-1.
+  // False (graph left empty) if the image does not fit; the caller rebuilds.
+  bool LoadGraph(const GraphImage& img) {
+    if (!cur_->graph || cur_->graph->size() != 0 || img.size() != rows()) return false;
+    return cur_->graph->Load(img);
+  }
+  // Any thread, on a reader's view: the graph restricted to the slots live in
+  // `snap`, numbered as a snapshot of `snap` would number them (the i-th live
+  // slot is node i). What a checkpoint writes to index/<lsn>.hnsw.
+  static GraphImage GraphImageOf(const Snapshot& snap) {
+    std::vector<uint32_t> remap(snap.rows(), HnswGraph::kNone);
+    uint32_t n = 0;
+    for (size_t s = 0; s < snap.rows(); ++s)
+      if (snap.live(s)) remap[s] = n++;
+    return snap.graph()->Consolidate(remap, n);
   }
 
   // Publishes `lsn` without a change (end of recovery). Must not go backwards.
@@ -363,6 +352,16 @@ class VectorTable {
     nv->rows.store(n, std::memory_order_relaxed);
     nv->live.store(n, std::memory_order_relaxed);
     nv->visible.store(snap.lsn(), std::memory_order_relaxed);
+    if (cur_->graph) {
+      // Same numbering as the copy above (i-th live slot -> slot i), so the
+      // repaired image drops straight onto the new chunks.
+      nv->graph = std::make_shared<HnswGraph>(nv->slots.get(), metric_, hnsw_);
+      if (cur_->graph->size() == snap.rows()) {
+        const bool ok = nv->graph->Load(GraphImageOf(snap));
+        (void)ok;  // built from our own graph: cannot fail; a failure would leave it empty, and we reindex
+      }
+      for (size_t s = nv->graph->size(); s < n; ++s) nv->graph->Insert(static_cast<uint32_t>(s));
+    }
     Publish(std::move(nv));
   }
 
@@ -394,6 +393,7 @@ class VectorTable {
   // The map is at half load: new Version, same chunks, map twice the size.
   void Grow() {
     auto nv = std::make_shared<Version>(cur_->slots, cur_->map.capacity() * 2);
+    nv->graph = cur_->graph;
     cur_->map.ForEach([&](uint64_t id, uint64_t s) { nv->map.Set(id, s); });
     nv->rows.store(cur_->rows.load(std::memory_order_relaxed), std::memory_order_relaxed);
     nv->live.store(cur_->live.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -409,6 +409,8 @@ class VectorTable {
   }
 
   const uint32_t dim_;
+  const Metric metric_;
+  const HnswParams hnsw_;
   std::shared_ptr<Version> cur_;                         // writer's handle
   std::atomic<std::shared_ptr<const Version>> published_;  // readers' handle
   uint64_t versions_ = 0;
