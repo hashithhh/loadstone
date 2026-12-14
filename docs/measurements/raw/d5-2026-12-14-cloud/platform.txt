@@ -1,0 +1,13 @@
+date:        2026-12-14T07:30:49+00:00
+git:         84c041a-dirty
+kernel:      Linux 6.18.44-fc-v1607 x86_64
+os:          Ubuntu 24.04.5 LTS
+cpu:         Intel(R) Xeon(R) Processor @ 2.10GHz
+filesystem:  ext4   /dev/vda rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534
+block dev:   vda  disk          1  256G
+stack:       vda disk
+compiler:    c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+baselines:   hnswlib v0.9.0 faiss v1.16.1 
+governor:    n/a (no cpufreq: VM)
+vcpus:       4, mem 15 GiB
+cpu flags:   avx2 avx512f fma

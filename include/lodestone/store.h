@@ -63,7 +63,7 @@ struct Options {
   uint32_t dim = 0;
   Metric metric = Metric::kL2;
   bool create_if_missing = true;
-  uint64_t wal_segment_bytes = 64ull << 20;  // guess; needs an ADR before shipping
+  uint64_t wal_segment_bytes = 64ull << 20;  // ADR-020
   // Checkpoint automatically once this many WAL bytes were written since the
   // last snapshot (0 = only on Checkpoint()). Bounds recovery time; ADR-011.
   uint64_t checkpoint_wal_bytes = 64ull << 20;

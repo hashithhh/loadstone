@@ -1,0 +1,21 @@
+system: hnswlib | run 1 | threads 1 (omp_get_max_threads=1)
+compiler: g++ 13.3.0 | optimized | NDEBUG | bench TU -mavx2
+hnswlib (header, see build/baselines/VERSIONS) | faiss 1.16.1
+SIFT: 1000000 base x 128, 10000 queries, M 16, efc 200
+ground truth: published sift_groundtruth.ivecs
+build 504.0 s | RSS before build 514 MiB | peak RSS after build 1226 MiB (+712) | on disk 630.0 MiB
+notes: SIMD AVX (compile-time)
+| system | mode | ef | recall@10 | mean µs | p50 µs | p95 µs | p99 µs | QPS |
+|---|---|---|---|---|---|---|---|---|
+| hnswlib | batch1 | 10 | 0.7099 | 52.0 | 46.0 | 81.9 | 133.6 | 19240 |
+| hnswlib | batch1 | 16 | 0.8013 | 66.6 | 60.4 | 99.5 | 155.9 | 15008 |
+| hnswlib | batch1 | 24 | 0.8651 | 86.3 | 80.3 | 130.1 | 183.5 | 11592 |
+| hnswlib | batch1 | 32 | 0.9032 | 105.6 | 99.7 | 155.8 | 195.6 | 9469 |
+| hnswlib | batch1 | 48 | 0.9431 | 173.3 | 164.9 | 248.0 | 301.8 | 5770 |
+| hnswlib | batch1 | 64 | 0.9633 | 199.5 | 189.5 | 285.7 | 341.4 | 5013 |
+| hnswlib | batch1 | 96 | 0.9815 | 285.0 | 269.5 | 412.8 | 482.3 | 3509 |
+| hnswlib | batch1 | 128 | 0.9893 | 324.5 | 324.0 | 451.6 | 549.8 | 3082 |
+| hnswlib | batch1 | 192 | 0.9952 | 516.6 | 495.9 | 763.4 | 1038.1 | 1936 |
+| hnswlib | batch1 | 256 | 0.9974 | 639.8 | 623.3 | 955.4 | 1086.1 | 1563 |
+| hnswlib | batch1 | 384 | 0.9985 | 971.8 | 928.8 | 1432.2 | 1642.5 | 1029 |
+| hnswlib | batch1 | 512 | 0.9991 | 1226.8 | 1167.3 | 1801.4 | 2362.0 | 815 |

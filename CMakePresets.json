@@ -5,6 +5,7 @@
       "binaryDir": "${sourceDir}/build/${presetName}" },
     { "name": "debug",   "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LODESTONE_TEST_POINTS": "ON" } },
     { "name": "release", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "bench",   "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "LODESTONE_BUILD_BASELINES": "ON", "LODESTONE_BUILD_TESTS": "OFF" } },
     { "name": "asan",    "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LODESTONE_SANITIZER": "address", "LODESTONE_TEST_POINTS": "ON" } },
     { "name": "tsan",    "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LODESTONE_SANITIZER": "thread", "LODESTONE_TEST_POINTS": "ON" } },
     { "name": "mutant-publish-before-write", "inherits": "base",
@@ -21,6 +22,7 @@
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
+    { "name": "bench", "configurePreset": "bench" },
     { "name": "asan", "configurePreset": "asan" },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "killtest", "configurePreset": "killtest" },

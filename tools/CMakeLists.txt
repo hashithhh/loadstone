@@ -14,3 +14,20 @@ target_include_directories(lodestone_recovery_bench PRIVATE common)
 add_executable(lodestone_hnsw_bench bench/hnsw_bench.cc)
 target_link_libraries(lodestone_hnsw_bench PRIVATE lodestone)
 target_include_directories(lodestone_hnsw_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# D5 (phase 4.3): baselines are bench-only dependencies (ADR-001), built by
+# scripts/baselines-setup.sh at pinned versions into LODESTONE_BASELINES_PREFIX.
+if(LODESTONE_BUILD_BASELINES)
+  find_package(OpenMP REQUIRED)
+  find_library(FAISS_LIB faiss_avx2 PATHS ${LODESTONE_BASELINES_PREFIX}/lib NO_DEFAULT_PATH REQUIRED)
+  find_package(BLAS REQUIRED)
+  find_package(LAPACK REQUIRED)
+  add_executable(lodestone_ann_bench bench/ann_bench.cc)
+  target_include_directories(lodestone_ann_bench SYSTEM PRIVATE ${LODESTONE_BASELINES_PREFIX}/include)
+  target_include_directories(lodestone_ann_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  # hnswlib picks its SIMD at compile time from these macros. AVX2+FMA matches
+  # Lodestone's kernel (ADR-018) and FAISS's avx2 build; no AVX-512 for anyone.
+  target_compile_options(lodestone_ann_bench PRIVATE -mavx2 -mfma -Wno-conversion -Wno-shadow -Wno-unused-parameter)
+  target_link_libraries(lodestone_ann_bench PRIVATE lodestone ${FAISS_LIB} OpenMP::OpenMP_CXX ${LAPACK_LIBRARIES} ${BLAS_LIBRARIES})
+  set_target_properties(lodestone_ann_bench PROPERTIES BUILD_RPATH ${LODESTONE_BASELINES_PREFIX}/lib)
+endif()

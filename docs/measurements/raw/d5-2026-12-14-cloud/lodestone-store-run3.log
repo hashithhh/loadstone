@@ -1,0 +1,21 @@
+system: lodestone-store | run 3 | threads 1 (omp_get_max_threads=1)
+compiler: g++ 13.3.0 | optimized | NDEBUG | bench TU -mavx2
+hnswlib (header, see build/baselines/VERSIONS) | faiss 1.16.1
+SIFT: 1000000 base x 128, 10000 queries, M 16, efc 200
+ground truth: published sift_groundtruth.ivecs
+build 1027.5 s | RSS before build 514 MiB | peak RSS after build 2054 MiB (+1540) | on disk 630.9 MiB
+notes: kernel avx2+fma, durable inserts, reopen 1.61 s, index loaded from file
+| system | mode | ef | recall@10 | mean µs | p50 µs | p95 µs | p99 µs | QPS |
+|---|---|---|---|---|---|---|---|---|
+| lodestone-store | batch1 | 10 | 0.7087 | 63.8 | 57.9 | 93.7 | 135.0 | 15667 |
+| lodestone-store | batch1 | 16 | 0.8022 | 104.0 | 89.7 | 165.7 | 243.6 | 9614 |
+| lodestone-store | batch1 | 24 | 0.8657 | 150.1 | 147.4 | 229.7 | 272.1 | 6663 |
+| lodestone-store | batch1 | 32 | 0.9033 | 195.9 | 195.6 | 289.9 | 376.5 | 5105 |
+| lodestone-store | batch1 | 48 | 0.9432 | 282.9 | 245.8 | 443.0 | 811.1 | 3535 |
+| lodestone-store | batch1 | 64 | 0.9630 | 404.4 | 387.8 | 540.8 | 1085.0 | 2473 |
+| lodestone-store | batch1 | 96 | 0.9816 | 444.2 | 408.2 | 647.2 | 861.1 | 2251 |
+| lodestone-store | batch1 | 128 | 0.9894 | 576.2 | 541.1 | 838.8 | 1025.9 | 1735 |
+| lodestone-store | batch1 | 192 | 0.9952 | 900.5 | 935.8 | 1219.1 | 1442.9 | 1111 |
+| lodestone-store | batch1 | 256 | 0.9973 | 1135.0 | 1169.4 | 1590.1 | 1791.5 | 881 |
+| lodestone-store | batch1 | 384 | 0.9987 | 1313.7 | 1228.1 | 2035.4 | 2354.3 | 761 |
+| lodestone-store | batch1 | 512 | 0.9991 | 1810.0 | 1703.2 | 2680.2 | 3178.5 | 552 |
