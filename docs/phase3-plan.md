@@ -34,6 +34,14 @@ write `index/<lsn>.hnsw` and recovery can load it instead of rebuilding
 | 3.4 | Recall vs the exact index, D4 | `tools/bench/hnsw_bench.cc`, `docs/measurements/d4-*.md` |
 | 3.4a | Recall at 10/30/50% deleted, ADR-014 threshold | same |
 
+## Status (2026-12-14)
+
+All packages done. 3.1a, 3.3a and 3.4a were finished in a cloud container
+while the laptop was away:
+`docs/measurements/3.4a-2026-12-14-cloud.md`,
+`docs/measurements/d2-index-2026-12-14-cloud.md`, ADR-015 (Accepted),
+ADR-014 (measured; threshold choice open).
+
 ## Concepts to own
 
 1. **Why HNSW is a skip list of graphs.** Each element's top layer is drawn
@@ -65,9 +73,13 @@ write `index/<lsn>.hnsw` and recovery can load it instead of rebuilding
    and recall can fall as the dead fraction grows. That is why ADR-014's
    threshold waited for 3.4a.
 8. **Repairing a graph without a rebuild.** For each list that named a dropped
-   node, take the kept neighbours plus the dropped node's kept neighbours, cut
-   to the nearest `ef_construction`, and re-run the selection. One hop, as in
-   FreshDiskANN's delete consolidation. Compaction and the index file share it.
+   node, keep every surviving neighbour and refill only the freed places from
+   the dropped node's kept neighbours (selection test first, then nearest).
+   One hop, as in FreshDiskANN's delete consolidation. Compaction and the
+   index file share it. Know why the first version (re-run the selection over
+   the whole list) thinned the graph: a build keeps back-links beyond what the
+   heuristic would choose, and ~88% of lists lose a neighbour at 10% deleted
+   (3.4a, 2026-12-14). Know what two hops would buy and cost.
 9. **Readers that never wait on a mutating graph.** Fixed-capacity lists of
    atomics; the writer stores entries then the count with release, readers load
    with acquire. A reader may see a list mid-rewrite, a mix of old and new

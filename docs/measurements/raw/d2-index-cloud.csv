@@ -1,0 +1,7 @@
+records,case,open_ms_median,open_ms_all,index_ms_median,dir_bytes,cache
+10000,index file loaded,13.436,15.950 13.436 13.012,3.045,6776035,warm
+10000,index rebuilt from snapshot,2756.725,2768.762 2756.725 2695.140,2745.156,5400139,warm
+10000,WAL replay incl. graph inserts,2749.623,2794.342 2749.623 2626.186,0.000,5570103,warm
+100000,index file loaded,162.277,164.662 162.277 160.944,40.303,67755466,warm
+100000,index rebuilt from snapshot,56216.588,57559.711 55891.248 56216.588,56088.669,53997354,warm
+100000,WAL replay incl. graph inserts,55987.685,57764.821 55987.685 55427.580,0.000,55697318,warm

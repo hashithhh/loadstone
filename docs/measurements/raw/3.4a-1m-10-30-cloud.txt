@@ -1,0 +1,60 @@
+kernel: avx2+fma | threads(gt): 2 | compiler: g++ 13.3.0 | NDEBUG
+  built 100000 (26 s)
+  built 200000 (71 s)
+  built 300000 (123 s)
+  built 400000 (181 s)
+  built 500000 (241 s)
+  built 600000 (303 s)
+  built 700000 (364 s)
+  built 800000 (430 s)
+  built 900000 (495 s)
+  built 1000000 (563 s)
+  gt 340.6 s
+SIFT: 1000000 base, 10000 queries, M 16, efc 200
+| deleted | state | ef | recall@10 | p50 µs | p95 µs | QPS |
+|---|---|---|---|---|---|---|
+| 10% | tombstoned: mean degree L0 21.11, L1 13.76 | | | | | |
+| 10% | tombstoned | 32 | 0.9117 | 151 | 222 | 6331 |
+| 10% | tombstoned | 64 | 0.9682 | 281 | 371 | 3514 |
+| 10% | tombstoned | 128 | 0.9914 | 520 | 714 | 1900 |
+  gt 252.8 s
+| 10% | compaction took 14.9 s | | | | | |
+| 10% | compacted: mean degree L0 21.11, L1 13.77 | | | | | |
+| 10% | compacted | 32 | 0.9032 | 132 | 195 | 7222 |
+| 10% | compacted | 64 | 0.9632 | 248 | 340 | 3940 |
+| 10% | compacted | 128 | 0.9896 | 465 | 607 | 2156 |
+  gt 274.3 s
+| 10% | rebuild took 509.1 s | | | | | |
+| 10% | rebuilt: mean degree L0 21.11, L1 13.72 | | | | | |
+| 10% | rebuilt | 32 | 0.9053 | 149 | 226 | 6365 |
+| 10% | rebuilt | 64 | 0.9655 | 260 | 372 | 3707 |
+| 10% | rebuilt | 128 | 0.9905 | 473 | 620 | 2112 |
+  built 100000 (28 s)
+  built 200000 (77 s)
+  built 300000 (136 s)
+  built 400000 (205 s)
+  built 500000 (273 s)
+  built 600000 (343 s)
+  built 700000 (418 s)
+  built 800000 (489 s)
+  built 900000 (562 s)
+  built 1000000 (641 s)
+  gt 336.5 s
+| 30% | tombstoned: mean degree L0 21.11, L1 13.76 | | | | | |
+| 30% | tombstoned | 32 | 0.9283 | 202 | 298 | 4758 |
+| 30% | tombstoned | 64 | 0.9764 | 372 | 554 | 2597 |
+| 30% | tombstoned | 128 | 0.9940 | 669 | 945 | 1470 |
+  gt 203.9 s
+| 30% | compaction took 26.8 s | | | | | |
+| 30% | compacted: mean degree L0 21.12, L1 13.76 | | | | | |
+| 30% | compacted | 32 | 0.9035 | 130 | 202 | 7283 |
+| 30% | compacted | 64 | 0.9640 | 243 | 356 | 3969 |
+| 30% | compacted | 128 | 0.9901 | 440 | 587 | 2261 |
+  gt 214.2 s
+| 30% | rebuild took 371.7 s | | | | | |
+| 30% | rebuilt: mean degree L0 21.10, L1 13.63 | | | | | |
+| 30% | rebuilt | 32 | 0.9094 | 135 | 201 | 7069 |
+| 30% | rebuilt | 64 | 0.9682 | 253 | 362 | 3777 |
+| 30% | rebuilt | 128 | 0.9914 | 469 | 683 | 2088 |
+  built 100000 (28 s)
+  built 200000 (75 s)

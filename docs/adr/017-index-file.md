@@ -35,8 +35,11 @@ which path was taken and why a file was rejected.
 from the same pinned reader view it serialises the snapshot from, while the
 writer keeps inserting. Nodes that are dead at the checkpoint LSN, or were
 inserted after it, are dropped; a list that named one is rebuilt from its
-kept neighbours plus the dropped node's kept neighbours (one hop), cut to the
-`ef_construction` nearest, then the paper's neighbour selection. Compaction
+surviving neighbours, all kept, with the freed places refilled from the
+dropped nodes' kept neighbours (one hop): first by the paper's selection test
+seeded with the survivors, then nearest-first up to the list's old length.
+(Until 2026-12-14 the whole list was re-selected, which re-pruned the
+back-links a build keeps and cost 0.013 recall at 10% deleted; 3.4a.) Compaction
 uses the same routine (`HnswGraph::Consolidate`), so "load a checkpointed
 graph" and "compact the graph" are the same code path and the same test.
 
