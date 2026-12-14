@@ -1,0 +1,21 @@
+system: lodestone | run 1 | threads 1 (omp_get_max_threads=1)
+compiler: g++ 13.3.0 | optimized | NDEBUG | bench TU -mavx2
+hnswlib (header, see build/baselines/VERSIONS) | faiss 1.16.1
+SIFT: 1000000 base x 128, 10000 queries, M 16, efc 200
+ground truth: published sift_groundtruth.ivecs
+build 716.6 s | RSS before build 514 MiB | peak RSS after build 1267 MiB (+752) | on disk 0.0 MiB
+notes: kernel avx2+fma, no WAL
+| system | mode | ef | recall@10 | mean µs | p50 µs | p95 µs | p99 µs | QPS |
+|---|---|---|---|---|---|---|---|---|
+| lodestone | batch1 | 10 | 0.7087 | 81.1 | 73.5 | 137.5 | 182.5 | 12323 |
+| lodestone | batch1 | 16 | 0.8022 | 99.4 | 90.2 | 162.8 | 201.9 | 10063 |
+| lodestone | batch1 | 24 | 0.8657 | 129.3 | 115.7 | 210.3 | 270.5 | 7736 |
+| lodestone | batch1 | 32 | 0.9033 | 194.5 | 186.6 | 296.0 | 419.6 | 5140 |
+| lodestone | batch1 | 48 | 0.9432 | 281.3 | 287.3 | 420.7 | 529.6 | 3554 |
+| lodestone | batch1 | 64 | 0.9630 | 248.4 | 237.0 | 386.8 | 505.3 | 4026 |
+| lodestone | batch1 | 96 | 0.9816 | 459.1 | 450.2 | 656.0 | 802.2 | 2178 |
+| lodestone | batch1 | 128 | 0.9894 | 532.7 | 484.8 | 786.3 | 887.2 | 1877 |
+| lodestone | batch1 | 192 | 0.9952 | 915.0 | 940.6 | 1209.7 | 1474.7 | 1093 |
+| lodestone | batch1 | 256 | 0.9973 | 1078.1 | 1066.8 | 1529.5 | 1792.7 | 928 |
+| lodestone | batch1 | 384 | 0.9987 | 1260.9 | 1200.4 | 1963.8 | 2223.4 | 793 |
+| lodestone | batch1 | 512 | 0.9991 | 1865.0 | 1711.3 | 2823.8 | 3562.9 | 536 |

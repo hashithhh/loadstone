@@ -1,0 +1,11 @@
+system: faiss-flat | run 1 | threads 1 (omp_get_max_threads=1)
+compiler: g++ 13.3.0 | optimized | NDEBUG | bench TU -mavx2
+hnswlib (header, see build/baselines/VERSIONS) | faiss 1.16.1
+SIFT: 1000000 base x 128, 1000 queries, M 16, efc 200
+ground truth: published sift_groundtruth.ivecs
+build 0.3 s | RSS before build 498 MiB | peak RSS after build 987 MiB (+488) | on disk 488.3 MiB
+notes: libfaiss_avx2, OpenBLAS, omp threads 1
+| system | mode | ef | recall@10 | mean µs | p50 µs | p95 µs | p99 µs | QPS |
+|---|---|---|---|---|---|---|---|---|
+| faiss-flat | batch1 | 0 | 0.9991 | 67169.1 | 69546.3 | 77875.2 | 88875.6 | 15 |
+| faiss-flat | batched | 0 | 0.9991 | 2047.1 | 0.0 | 0.0 | 0.0 | 488 |

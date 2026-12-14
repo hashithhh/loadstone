@@ -16,6 +16,9 @@
 //
 // Flags: --n N  --queries Q  --m 16  --efc 200  --ef 10,16,...  --work DIR
 //        --out FILE (CSV rows appended)  --run R (label for the CSV)
+//        --reuse DIR (lodestone-store only: build into DIR once and keep it;
+//                     later runs open it instead of rebuilding, so search-side
+//                     experiments cost seconds, not 17 minutes)
 //
 // Every system: single thread for build and search (FAISS OpenMP set to 1),
 // same M and ef_construction, ids 0..n-1, k = 10, recall@10 against the
@@ -127,7 +130,7 @@ uint64_t DirBytes(const fs::path& p) {
 }
 
 struct Args {
-  std::string system, dir, work = "/tmp/ann_bench", out, run = "1";
+  std::string system, dir, work = "/tmp/ann_bench", out, run = "1", reuse;
   size_t n = SIZE_MAX, queries = 10000;
   uint32_t m = 16, efc = 200;
   std::vector<uint32_t> ef{10, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512};
@@ -152,6 +155,7 @@ Args Parse(int argc, char** argv) {
     else if (k == "--work") a.work = v;
     else if (k == "--out") a.out = v;
     else if (k == "--run") a.run = v;
+    else if (k == "--reuse") a.reuse = v;
     else {
       std::fprintf(stderr, "unknown flag %s\n", k.c_str());
       std::exit(2);
@@ -234,12 +238,23 @@ struct LodestoneStore : System {
   SearchParams sp;
   double reopen_s = 0;
   bool loaded = false;
-  LodestoneStore(uint32_t m, uint32_t efc, fs::path d) : dir(std::move(d)) {
+  bool reuse = false;
+  LodestoneStore(uint32_t m, uint32_t efc, fs::path d, bool r) : dir(std::move(d)), reuse(r) {
     opts.hnsw_m = m;
     opts.hnsw_ef_construction = efc;
   }
   void Build(const Mat& base) override {
     opts.dim = base.dim;
+    if (reuse && fs::exists(dir / "MANIFEST")) {
+      Check(Store::Open(dir.string(), opts, &st));
+      if (st->Size() != base.n) {
+        std::fprintf(stderr, "--reuse %s holds %llu vectors, want %zu\n", dir.c_str(),
+                     static_cast<unsigned long long>(st->Size()), base.n);
+        std::exit(2);
+      }
+      std::fprintf(stderr, "  reusing %s (build time below is the open, not a build)\n", dir.c_str());
+      return;
+    }
     fs::remove_all(dir);
     Check(Store::Open(dir.string(), opts, &st));
     for (size_t i = 0; i < base.n; ++i) {
@@ -432,7 +447,9 @@ int main(int argc, char** argv) {
 
   std::unique_ptr<System> sys;
   if (a.system == "lodestone") sys = std::make_unique<LodestoneIndexOnly>(a.m, a.efc);
-  else if (a.system == "lodestone-store") sys = std::make_unique<LodestoneStore>(a.m, a.efc, work / "store");
+  else if (a.system == "lodestone-store")
+    sys = std::make_unique<LodestoneStore>(a.m, a.efc, a.reuse.empty() ? work / "store" : fs::path(a.reuse),
+                                           !a.reuse.empty());
   else if (a.system == "hnswlib") sys = std::make_unique<Hnswlib>(a.m, a.efc);
   else if (a.system == "faiss-hnsw") sys = std::make_unique<FaissHnsw>(a.m, a.efc);
   else if (a.system == "faiss-flat") sys = std::make_unique<FaissFlat>();

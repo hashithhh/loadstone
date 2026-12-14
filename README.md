@@ -55,10 +55,37 @@ the survivors. With the index file saved at checkpoint, a 100k store opens in
 [3.4a](docs/measurements/3.4a-2026-12-14-cloud.md),
 [D2 with the index](docs/measurements/d2-index-2026-12-14-cloud.md).
 
-> **Status:** phases 1 to 3 done (storage, WAL, crash recovery, concurrent
-> readers, compaction, HNSW). Next: phase 4, the comparison with hnswlib and
-> FAISS on the same machine (D5). Expect Lodestone to be slower than both; it
-> will never claim otherwise.
+## Against hnswlib and FAISS (D5)
+
+**Lodestone is slower than both.** At recall@10 = 0.95 on SIFT1M its p95
+latency is **1.57x hnswlib's and 1.56x FAISS's** (p50: 1.60x and 1.48x);
+across recall 0.90 to 0.99 the ratio is 1.15x to 1.62x. Same `M` (16) and
+`ef_construction` (200) for all three, one thread, AVX2 for everyone, each
+query timed alone, median of 3 runs, hnswlib 0.9.0 and FAISS 1.16.1 built
+from pinned tags. **Measured on a 4-vCPU cloud VM**, whose run-to-run noise is
+around ±15%; not comparable to the laptop numbers above. Recall at a given
+`ef` matches hnswlib to the third decimal; the gap is per-query cost, it
+appears only when the data stops fitting in cache (no gap at 200k vectors),
+and its cause is not pinned down yet (a prefetch experiment did not close
+it). Building the index takes 1.23x hnswlib's time; peak memory during a
+checkpoint is about twice the data. Details, method and open questions:
+[docs/measurements/d5-2026-12-14-cloud.md](docs/measurements/d5-2026-12-14-cloud.md).
+
+## Network API
+
+`lodestone_server` serves one store over HTTP/1.1 + JSON; a `200` on a write
+means the write is durable, exactly as `OK` does in the library. Protocol:
+[docs/api.md](docs/api.md) (ADR-019). Python client, standard library only:
+`clients/python/lodestone_client.py`. No authentication or TLS; it binds to
+127.0.0.1 by default.
+
+```bash
+build/release/server/lodestone_server --dir /var/lib/lodestone --dim 384 --metric ip
+```
+
+> **Status:** phases 1 to 4 done (storage, WAL, crash recovery, concurrent
+> readers, compaction, HNSW, network API, benchmarks). Next: phase 5, a
+> Lodestone backend in Nexus beside pgvector (D6).
 
 ## Build and test
 
@@ -66,7 +93,7 @@ the survivors. With the index file saved at checkpoint, a 100k store opens in
 cmake --preset debug && cmake --build --preset debug && ctest --preset debug
 ```
 
-Presets: `debug`, `release`, `asan`, `tsan`, `killtest` (test points on),
+Presets: `debug`, `release`, `bench` (D5, with the baselines), `asan`, `tsan`, `killtest` (test points on),
 `mutant-skip-fsync`, `mutant-ack-before-flush` (deliberately broken, for the
 mutation check only).
 
@@ -97,6 +124,10 @@ byte for byte, each confirmed delete stayed deleted, and nothing was invented.
 | `tools/bench/bench_fsync.cc` | fsync / fdatasync / group-commit cost, for the flush-policy ADR |
 | `scripts/d2-recovery.sh` | D2: recovery time by WAL size |
 | `scripts/d2-index.sh` | D2: open time with the index file vs rebuilding it |
+| `server/` | HTTP server (`http_api.cc` maps requests to `Store` calls) |
+| `clients/python/` | Python client and its end-to-end test |
+| `tools/bench/ann_bench.cc` | D5: Lodestone vs hnswlib vs FAISS, one system per process |
+| `scripts/baselines-setup.sh`, `d5-bench.sh`, `d5-report.py` | Build the pinned baselines, run D5, aggregate it |
 | `docs/adr/` | Decisions |
 
 ## License

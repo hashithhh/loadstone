@@ -24,3 +24,4 @@ release, backed by a measurement where it can be.
 | [016](016-hnsw-parameters.md) | HNSW rules and parameters: M 16, ef_construction 200, ef 64 (OD-2) | Accepted |
 | [017](017-index-file.md) | The index file is derived; a bad one means rebuild | Accepted |
 | [018](018-simd-distance.md) | AVX2+FMA distance kernel chosen at runtime (OD-9) | Accepted |
+| [019](019-network-protocol.md) | Network API: HTTP/1.1 + JSON, one server per store (OD-5) | Accepted |

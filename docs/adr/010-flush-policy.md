@@ -11,3 +11,9 @@
 - When group commit arrives, one flush covers several records. A power loss during writeback can then persist a later record without an earlier one, both unacknowledged. ADR-008 would refuse to start on that. Group commit therefore needs ADR-008 refined (ignore bad records after the last flushed LSN) in the same change.
 
 **Revisit if.** Concurrent clients arrive (phase 4) or the measurement is repeated and differs materially.
+
+**Phase 4 revisit (2026-12-14).** Concurrent clients now exist (ADR-019's
+server), so group commit would cover something. Recommended: keep one
+`fdatasync` per write for now; adding group commit needs ADR-008 refined in
+the same change and the power-loss kill test re-run. Decision put to the
+owner on 2026-12-14; this ADR stays as is until answered.

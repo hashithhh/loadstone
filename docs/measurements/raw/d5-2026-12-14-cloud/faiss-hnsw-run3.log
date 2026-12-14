@@ -1,0 +1,33 @@
+system: faiss-hnsw | run 3 | threads 1 (omp_get_max_threads=1)
+compiler: g++ 13.3.0 | optimized | NDEBUG | bench TU -mavx2
+hnswlib (header, see build/baselines/VERSIONS) | faiss 1.16.1
+SIFT: 1000000 base x 128, 10000 queries, M 16, efc 200
+ground truth: published sift_groundtruth.ivecs
+build 643.1 s | RSS before build 514 MiB | peak RSS after build 1147 MiB (+632) | on disk 625.9 MiB
+notes: libfaiss_avx2, OpenBLAS, omp threads 1
+| system | mode | ef | recall@10 | mean µs | p50 µs | p95 µs | p99 µs | QPS |
+|---|---|---|---|---|---|---|---|---|
+| faiss-hnsw | batch1 | 10 | 0.7157 | 56.6 | 52.3 | 91.4 | 118.0 | 17680 |
+| faiss-hnsw | batched | 10 | 0.7157 | 55.9 | 0.0 | 0.0 | 0.0 | 17901 |
+| faiss-hnsw | batch1 | 16 | 0.8075 | 78.8 | 72.3 | 119.8 | 156.2 | 12691 |
+| faiss-hnsw | batched | 16 | 0.8075 | 78.7 | 0.0 | 0.0 | 0.0 | 12713 |
+| faiss-hnsw | batch1 | 24 | 0.8735 | 113.5 | 110.1 | 163.4 | 199.2 | 8809 |
+| faiss-hnsw | batched | 24 | 0.8735 | 120.4 | 0.0 | 0.0 | 0.0 | 8307 |
+| faiss-hnsw | batch1 | 32 | 0.9108 | 142.0 | 140.7 | 193.2 | 227.3 | 7040 |
+| faiss-hnsw | batched | 32 | 0.9108 | 115.8 | 0.0 | 0.0 | 0.0 | 8633 |
+| faiss-hnsw | batch1 | 48 | 0.9485 | 194.2 | 182.8 | 275.3 | 429.1 | 5149 |
+| faiss-hnsw | batched | 48 | 0.9485 | 194.8 | 0.0 | 0.0 | 0.0 | 5134 |
+| faiss-hnsw | batch1 | 64 | 0.9675 | 243.5 | 237.8 | 326.9 | 456.0 | 4107 |
+| faiss-hnsw | batched | 64 | 0.9675 | 247.0 | 0.0 | 0.0 | 0.0 | 4048 |
+| faiss-hnsw | batch1 | 96 | 0.9834 | 360.0 | 359.2 | 456.1 | 592.9 | 2778 |
+| faiss-hnsw | batched | 96 | 0.9834 | 355.1 | 0.0 | 0.0 | 0.0 | 2816 |
+| faiss-hnsw | batch1 | 128 | 0.9904 | 465.1 | 467.2 | 581.5 | 781.2 | 2150 |
+| faiss-hnsw | batched | 128 | 0.9904 | 444.1 | 0.0 | 0.0 | 0.0 | 2252 |
+| faiss-hnsw | batch1 | 192 | 0.9954 | 722.8 | 695.7 | 881.0 | 1547.1 | 1384 |
+| faiss-hnsw | batched | 192 | 0.9954 | 673.8 | 0.0 | 0.0 | 0.0 | 1484 |
+| faiss-hnsw | batch1 | 256 | 0.9973 | 867.7 | 871.6 | 1106.1 | 1441.3 | 1152 |
+| faiss-hnsw | batched | 256 | 0.9973 | 862.5 | 0.0 | 0.0 | 0.0 | 1159 |
+| faiss-hnsw | batch1 | 384 | 0.9987 | 1272.9 | 1276.0 | 1637.7 | 1963.3 | 786 |
+| faiss-hnsw | batched | 384 | 0.9987 | 1254.2 | 0.0 | 0.0 | 0.0 | 797 |
+| faiss-hnsw | batch1 | 512 | 0.9990 | 1650.1 | 1661.2 | 2129.0 | 2380.6 | 606 |
+| faiss-hnsw | batched | 512 | 0.9990 | 1629.6 | 0.0 | 0.0 | 0.0 | 614 |
