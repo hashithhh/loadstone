@@ -301,6 +301,13 @@ int main(int argc, char** argv) {
 
     // ---- power loss: drop everything that was not fsynced -------------------
     if (!a.lazyfs_fifo.empty()) {
+      // Open the completion fifo for reading *before* asking for the fault.
+      // LazyFS writes "finished" to it once; if no reader has it open at that
+      // moment the write fails with EPIPE and the message is lost (seen at
+      // trial 77 of a 100-trial run, 2026-12-14). Opening it after sending
+      // the command left that window open.
+      int dfd = -1;
+      if (!a.lazyfs_done_fifo.empty()) dfd = ::open(a.lazyfs_done_fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
       // O_NONBLOCK: if LazyFS is not running there is no reader, open fails
       // with ENXIO, and the run stops instead of hanging forever.
       int ffd = ::open(a.lazyfs_fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
@@ -312,7 +319,6 @@ int main(int argc, char** argv) {
       // clear-cache is asynchronous; LazyFS writes "finished::clear-cache" to
       // fifo_path_completed when done. Checking before that would be a race.
       if (!a.lazyfs_done_fifo.empty()) {
-        int dfd = ::open(a.lazyfs_done_fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         std::string dbuf, msg;
         bool to = false;
         if (dfd < 0 || !ReadLine(dfd, dbuf, msg, std::chrono::steady_clock::now() + std::chrono::seconds(30), &to)) {
