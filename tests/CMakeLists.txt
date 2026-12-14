@@ -22,3 +22,15 @@ add_executable(lodestone_tests
 target_link_libraries(lodestone_tests PRIVATE lodestone GTest::gtest_main)
 target_include_directories(lodestone_tests PRIVATE ${CMAKE_SOURCE_DIR}/tools/common ${CMAKE_SOURCE_DIR}/src)
 gtest_discover_tests(lodestone_tests DISCOVERY_TIMEOUT 30)
+
+if(TARGET lodestone_http)
+  add_executable(lodestone_server_tests server_test.cc)
+  target_link_libraries(lodestone_server_tests PRIVATE lodestone_http GTest::gtest_main)
+  gtest_discover_tests(lodestone_server_tests DISCOVERY_TIMEOUT 30)
+endif()
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(TARGET lodestone_server AND Python3_FOUND)
+  add_test(NAME PythonClient.EndToEnd
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/clients/python/test_client.py $<TARGET_FILE:lodestone_server>)
+endif()
