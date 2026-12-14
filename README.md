@@ -71,6 +71,19 @@ it). Building the index takes 1.23x hnswlib's time; peak memory during a
 checkpoint is about twice the data. Details, method and open questions:
 [docs/measurements/d5-2026-12-14-cloud.md](docs/measurements/d5-2026-12-14-cloud.md).
 
+## Inside Nexus (D6)
+
+Lodestone runs as an optional vector backend in
+[Nexus](https://github.com/hashithhh/nexus-ai) (`VECTOR_BACKEND=lodestone`),
+beside pgvector, which stays the default. Postgres stays the system of record;
+Lodestone holds a derived copy and every hit is re-checked against Postgres.
+**D6 is an integration result, not a benchmark** (ADR-021): on 405 chunks of
+real Markdown with Nexus's hash embeddings, both backends return the exact
+scan's results (recall@10 1.000 pgvector, 0.997 Lodestone) and Lodestone's path
+costs about 2 ms more per call because it makes two round trips. No comparison
+of the two may be drawn from that. Details:
+[docs/measurements/d6-2026-12-14-cloud.md](docs/measurements/d6-2026-12-14-cloud.md).
+
 ## Network API
 
 `lodestone_server` serves one store over HTTP/1.1 + JSON; a `200` on a write
@@ -83,9 +96,10 @@ means the write is durable, exactly as `OK` does in the library. Protocol:
 build/release/server/lodestone_server --dir /var/lib/lodestone --dim 384 --metric ip
 ```
 
-> **Status:** phases 1 to 4 done (storage, WAL, crash recovery, concurrent
-> readers, compaction, HNSW, network API, benchmarks). Next: phase 5, a
-> Lodestone backend in Nexus beside pgvector (D6).
+> **Status:** phases 1 to 5 done (storage, WAL, crash recovery, concurrent
+> readers, compaction, HNSW, network API, benchmarks, Nexus integration).
+> D6 is integration only (ADR-021); a real D6 needs real embeddings and a
+> larger corpus.
 
 ## Build and test
 

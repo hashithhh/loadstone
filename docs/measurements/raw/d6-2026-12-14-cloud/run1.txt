@@ -1,0 +1,11 @@
+# D6 (integration only, ADR-021): no conclusion may be drawn
+platform        : Linux-6.18.44-fc-v1607-x86_64-with-glibc2.39 / Python 3.13.18
+embeddings      : local-hash-embedding-v1, 384 dims
+corpus          : 41 markdown files, 405 chunks
+queries         : 60 (markdown headings), k=10
+repeats         : 5 timed + 1 warm-up per query and backend
+lodestone ef    : 64, overfetch 4
+pgvector        : HNSW index from migration 0002, default ef_search
+backend    recall@k  p50 ms  p95 ms  (per call, embedding excluded)
+pgvector      1.000    2.87    3.94
+lodestone     0.997    4.63    6.07
