@@ -1,6 +1,6 @@
 # ADR-022 — Fetch fresh vectors early and check visibility once on clean versions
 
-Accepted for the laptop experiment, 2026-12-22.
+Accepted 2026-12-22.
 
 A search used to wait until each distance calculation to request the vector.
 It also read birth and death records when admitting candidates, even in

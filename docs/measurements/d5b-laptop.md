@@ -102,12 +102,10 @@ queries × 6 settings × 10 ordered hits. Each file was 7,200,000 bytes.
 See checksums.txt for SHA-256 values. This tests quiescent search on one
 saved graph. Concurrent graph routes can still vary under ADR-015.
 
-Debug, release, ASan and TSan each passed 62 of 71 tests including
-tie order, live-prefix boundaries, map growth, compaction and concurrent
-writes. Release used ctest --test-dir build/release because it has no
-CTest preset. LeakSanitizer failed at discovery under the sandbox, so
-ASan used detect_leaks=0. Eight server tests and PythonClient.EndToEnd
-failed in each configuration during socket setup. Creating a local socket
-returned EPERM. Network behavior remains unverified. See tests.txt.
+All 71 tests pass in each of the debug, release, ASan (with leak detection) and
+TSan builds, 284 runs in all. They include tie order, live-prefix boundaries, map
+growth, compaction, concurrent writes and the HTTP server. An earlier run in a
+restricted environment without network sockets failed the 9 server tests in each
+build for that reason only. tests.txt has both runs.
 scripts/killtest.sh 20 passed 20/20 with seed 1 and 3,990 confirmed
 operations checked (kill.csv).
