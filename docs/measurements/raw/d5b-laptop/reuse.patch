@@ -1,0 +1,40 @@
+--- a/tools/bench/ann_bench.cc
++++ b/tools/bench/ann_bench.cc
+@@ -1,3 +1,4 @@
++#include <iostream>
+ // D5 benchmark: Lodestone vs hnswlib vs FAISS on SIFT1M (phase 4.2, 4.3).
+ //
+ // One system per process, so peak RSS and build time belong to that system
+@@ -490,7 +491,31 @@
+   sys->Build(base);
+   const double build_s = Sec(t0, Clock::now());
+   const long hwm_after_build = StatusKb("VmHWM:");
+-  const uint64_t disk = sys->Save(work);
++  const uint64_t disk = 0;
++  std::ifstream stats("/proc/self/smaps_rollup");
++  for (std::string line; std::getline(stats,line);)
++    if (line.starts_with("AnonHugePages")) std::cerr << line << "\n";
++  if (auto* db = dynamic_cast<LodestoneStore*>(sys.get())) {
++    if (!db->st->OpenIndexStats().loaded_from_file) return 3;
++    db->loaded = true;
++    if (auto path = std::getenv("DUMP")) {
++      std::ofstream out(path, std::ios::binary);
++      for (auto ef : a.ef) {
++        db->SetEf(ef);
++        for (size_t i=0;i<q.n;++i) {
++          std::vector<Hit> hits;
++          db->Check(db->st->Search({q.row(i), q.dim}, 10, db->sp, &hits));
++          if (hits.size()!=10) return 4;
++          for(auto h : hits) {
++            out.write(reinterpret_cast<char*>(&h.id),8);
++            out.write(reinterpret_cast<char*>(&h.distance),4);
++          }
++        }
++      }
++      out.close();
++      return out ? 0 : 5;
++    }
++  }
+   std::printf("build %.1f s | RSS before build %ld MiB | peak RSS after build %ld MiB (+%ld) | on disk %.1f MiB\n",
+               build_s, rss_before / 1024, hwm_after_build / 1024, (hwm_after_build - rss_before) / 1024,
+               double(disk) / (1 << 20));
