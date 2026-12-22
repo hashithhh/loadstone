@@ -1,16 +1,22 @@
 # Old and new commit IDs
 
-On 2026-12-22 the author and co-author lines of some commits were cleaned up, which changed
-the IDs of those commits and the ones after them. No file, date or commit order changed.
+On 2026-12-22 the commit messages were cleaned up, and private planning notes were left out of this
+public copy, which changed the commit IDs. Dates and commit order did not change, and code differs only
+in comments.
 
 Records written before then quote the old IDs. These are the ones quoted in this repository.
 
-| Old | New |
+| Old | Here |
 | --- | --- |
-| `0033e66d4e0a` | `2f6fc84c9f24` |
-| `0cef145418b1` | `29c9f6bbf23e` |
+| `0033e66d4e0a` | `3ed3d5c1402a` |
+| `0cef145418b1` | `09a35de6996c` |
 | `2e010c3cbc7d` | `446a55983452` |
-| `7179bb69ca06` | `60659f33b6bc` |
-| `84c041ac21f8` | `562ffde50604` |
-| `90c876f85a2c` | `582441d62894` |
-| `cc9aea0c4192` | `a10b1eff7995` |
+| `7179bb69ca06` | `c185dd47d3db` |
+| `84c041ac21f8` | `8212d32bb864` |
+| `90c876f85a2c` | `7495dc727d11` |
+| `cc9aea0c4192` | `3e9277e8b6b3` |
+| `9a1391b` | `340314f5751b` |
+| `d429919` | `5f8798f09e42` |
+| `4330a33` | `928c6f532c76` |
+| `bb2d683` | `9bb29607a435` |
+| `35ea01a` | `c5196a788988` |
