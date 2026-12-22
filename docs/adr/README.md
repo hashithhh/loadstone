@@ -27,3 +27,4 @@ release, backed by a measurement where it can be.
 | [019](019-network-protocol.md) | Network API: HTTP/1.1 + JSON, one server per store (OD-5) | Accepted |
 | [020](020-wal-segment-size.md) | WAL segment size 64 MiB, equal to the checkpoint trigger | Accepted |
 | [021](021-d6-scope.md) | D6 is an integration result, not a benchmark (OD-11) | Accepted |
+| [022](022-hnsw-search-memory.md) | Fetch fresh vectors early; check visibility once on clean versions | Accepted 2026-12-22 |

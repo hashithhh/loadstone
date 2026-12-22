@@ -1,149 +1,81 @@
 # Lodestone
 
-A vector store written from scratch in C++: write-ahead log, crash recovery,
-and HNSW search. No RocksDB, hnswlib or FAISS underneath; those are
-the baselines it is measured against.
+Sole developer: Hashith Alakunta.
 
-## Kill-test result
+A vector database written from scratch in C++ that keeps its data when the power goes out.
 
-**0 confirmed writes lost and 0 corrupt records in 100 power-loss trials
-(57,605 confirmed operations checked), and in 100 SIGKILL trials (20,023).**
+AI search apps store text and images as vectors, which are long lists of numbers, and look for the
+closest ones. Lodestone does both the storage and the search without RocksDB, hnswlib or FAISS
+underneath.
 
-- *Power loss* runs the store on [LazyFS](https://github.com/dsrhaslab/lazyfs),
-  which drops every byte that was not fsynced when the process is killed. A
-  plain SIGKILL cannot see a missing fsync, because the kernel page cache
-  survives a process kill.
-- *The test can fail.* Two deliberately broken builds run through the same
-  harness and both fail: one that never fsyncs (99/100 trials failed) and one
-  that acknowledges a write before flushing it (23/100 failed, 19 of 21 when
-  killed right after an ack).
-- *Kills are aimed*, not only random: right after an acknowledgement, and at
-  8 named points inside the WAL write path and the checkpoint (after the
-  snapshot fsync, after the MANIFEST rename but before the directory fsync, and
-  so on).
-- *What 0/100 means:* the per-trial failure rate is below about 3% at 95%
-  confidence. It is evidence, not a proof.
-- *Recovery time* grows linearly with the log: 137 ms for 100,000 records
-  (56 MB of WAL), warm cache. The store checkpoints every 64 MiB of WAL to
-  bound it.
+## Results
 
-Full numbers, per-stratum counts and the platform:
-[docs/measurements/d1-d2-2026-12-13.md](docs/measurements/d1-d2-2026-12-13.md).
+| What was tested | Result |
+|---|---|
+| Confirmed writes lost in 200 crash trials, 100 of them simulated power cuts | **0** of 77,628 checked operations ([D1](docs/measurements/d1-d2-2026-12-13.md)) |
+| Half-written vectors seen by readers while the store was being killed | **0** in 7.5 million reads ([D3](docs/measurements/d3-2026-12-13.md)) |
+| True top-10 results found when searching one million vectors | **96.3%**, typically in 155 µs on one laptop thread ([D5b](docs/measurements/d5b-laptop.md)) |
+| Speed against hnswlib, a standard library for this, at 95% recall | **About level**: 169 µs against 168 µs at p95. It was 1.22× slower before two fixes ([D5b](docs/measurements/d5b-laptop.md)) |
 
-## Concurrent reads (D3)
+- Zero failures in 100 trials means the failure rate is probably below about 3%. It isn't proof.
+- The speed result is the median of five rounds on one laptop. hnswlib's own times moved a lot between
+  rounds, so read it as about level, not equal. At 99% recall Lodestone is still 12% slower.
+- It holds while nothing has been deleted or replaced. After that, and until the next compaction, each
+  candidate needs an extra check, which cost about 11% in trial runs.
+- An earlier comparison on a noisy cloud machine, which also included FAISS, had Lodestone about 1.6× slower
+  ([D5](docs/measurements/d5-2026-12-14-cloud.md)). It has not been repeated with the new code.
 
-One writer, many readers that never take the writer's lock. Each read sees the
-store exactly as of one durable LSN. In the kill test, 4 reader threads
-re-checked **7.5 million reads** against the expected bytes while the store was
-killed (100 SIGKILL and 100 power-loss trials): **0 torn reads**. A broken build
-that publishes a vector before writing it passes those value checks but fails
-under ThreadSanitizer (8/10 trials), so CI runs both. Details:
-[docs/measurements/d3-2026-12-13.md](docs/measurements/d3-2026-12-13.md).
+The crash test can fail, which is what makes it useful. Two deliberately broken builds went through
+the same power-cut test: the one that never flushes to disk failed 99 of 100 trials, and the one that
+confirms a write too early failed 23 of 100.
 
-## HNSW search (D4)
+## How it works
 
-**Recall@10 = 0.963 at ef 64 on SIFT1M** (M 16, ef_construction 200), p50
-188 µs on one thread of a Ryzen 7 7735HS laptop. The graph is built from the
-paper (Malkov & Yashunin), not from hnswlib. Readers never wait for the
-writer: neighbour lists are fixed-size arrays of atomics (ADR-015), and under
-a concurrent writer inserting 500k vectors no search pass scored below the
-quiesced graph. After deleting 10/30/50% and compacting, recall at ef 64 is
-0.963/0.964/0.964, within 0.002 to 0.007 of a graph rebuilt from scratch over
-the survivors. With the index file saved at checkpoint, a 100k store opens in
-0.16 s instead of 56 s of graph rebuild (cloud VM numbers). Details:
-[d4](docs/measurements/d4-2026-12-14.md),
-[3.4a](docs/measurements/3.4a-2026-12-14-cloud.md),
-[D2 with the index](docs/measurements/d2-index-2026-12-14-cloud.md).
-
-## Against hnswlib and FAISS (D5)
-
-**Lodestone is slower than both.** At recall@10 = 0.95 on SIFT1M its p95
-latency is **1.57x hnswlib's and 1.56x FAISS's** (p50: 1.60x and 1.48x);
-across recall 0.90 to 0.99 the ratio is 1.15x to 1.62x. Same `M` (16) and
-`ef_construction` (200) for all three, one thread, AVX2 for everyone, each
-query timed alone, median of 3 runs, hnswlib 0.9.0 and FAISS 1.16.1 built
-from pinned tags. **Measured on a 4-vCPU cloud VM**, whose run-to-run noise is
-around ±15%; not comparable to the laptop numbers above. Recall at a given
-`ef` matches hnswlib to the third decimal; the gap is per-query cost, it
-appears only when the data stops fitting in cache (no gap at 200k vectors),
-and its cause is not pinned down yet (a prefetch experiment did not close
-it). Building the index takes 1.23x hnswlib's time; peak memory during a
-checkpoint is about twice the data. Details, method and open questions:
-[docs/measurements/d5-2026-12-14-cloud.md](docs/measurements/d5-2026-12-14-cloud.md).
-
-## Inside Nexus (D6)
-
-Lodestone runs as an optional vector backend in
-[Nexus](https://github.com/hashithhh/nexus-ai) (`VECTOR_BACKEND=lodestone`),
-beside pgvector, which stays the default. Postgres stays the system of record;
-Lodestone holds a derived copy and every hit is re-checked against Postgres.
-**D6 is an integration result, not a benchmark** (ADR-021): on 405 chunks of
-real Markdown with Nexus's hash embeddings, both backends return the exact
-scan's results (recall@10 1.000 pgvector, 0.997 Lodestone) and Lodestone's path
-costs about 2 ms more per call because it makes two round trips. No comparison
-of the two may be drawn from that. Details:
-[docs/measurements/d6-2026-12-14-cloud.md](docs/measurements/d6-2026-12-14-cloud.md).
-
-## Network API
-
-`lodestone_server` serves one store over HTTP/1.1 + JSON; a `200` on a write
-means the write is durable, exactly as `OK` does in the library. Protocol:
-[docs/api.md](docs/api.md) (ADR-019). Python client, standard library only:
-`clients/python/lodestone_client.py`. No authentication or TLS; it binds to
-127.0.0.1 by default.
-
-```bash
-build/release/server/lodestone_server --dir /var/lib/lodestone --dim 384 --metric ip
+```
+write ──▶ log file ──▶ flush to disk ──▶ visible to readers ──▶ "confirmed"
+              │
+   crash ─────┴──▶ on restart, load the last checkpoint and replay the log
 ```
 
-> **Status:** phases 1 to 5 done (storage, WAL, crash recovery, concurrent
-> readers, compaction, HNSW, network API, benchmarks, Nexus integration).
-> D6 is integration only (ADR-021); a real D6 needs real embeddings and a
-> larger corpus.
+- **Durability:** a write is confirmed only after it has been flushed to disk. A damaged record at the
+  very end of the log is dropped, because it was never confirmed. Damage anywhere else stops the store
+  from opening, so data is never lost silently.
+- **Search:** an HNSW graph (a layered map of near neighbours) built from the original paper. It asks the CPU
+  to fetch vectors before they are needed ([ADR-022](docs/adr/022-hnsw-search-memory.md)).
+- **Reads during writes:** one writer and many readers. Readers never wait, and each one sees the store
+  as it was at a single moment.
+- **Cost:** one writer and one flush per write.
 
-## Build and test
+Lodestone also works as an optional backend for Nexus, my document research app. That
+was tested as an integration on 405 text chunks, not as a benchmark.
+
+## Quick start
+
+You need Linux, CMake, Ninja and a C++20 compiler.
 
 ```bash
 cmake --preset debug && cmake --build --preset debug && ctest --preset debug
 ```
 
-Presets: `debug`, `release`, `bench` (D5, with the baselines), `asan`, `tsan`, `killtest` (test points on),
-`mutant-skip-fsync`, `mutant-ack-before-flush` (deliberately broken, for the
-mutation check only).
-
-## Kill test
+Run it as a server:
 
 ```bash
-scripts/killtest.sh 100            # SIGKILL at random times and at named test points
-scripts/killtest-powerloss.sh 100  # power loss on LazyFS + the mutation check
+cmake --preset release && cmake --build --preset release
+build/release/server/lodestone_server --dir ./data --dim 384 --metric ip
 ```
 
-A confirmed write is one whose `Insert`/`Remove` returned OK, which happens
-only after the flush covering it returned. The harness records acks in its own
-process and checks after every recovery that each confirmed write survived
-byte for byte, each confirmed delete stayed deleted, and nothing was invented.
+The server has no login or encryption and listens only on your own machine by default. See the
+[API guide](docs/api.md) and the [Python client](clients/python/lodestone_client.py).
 
-## Layout
+Run the crash test yourself:
 
-| Path | What |
-|---|---|
-| `include/lodestone/store.h` | Public API |
-| `src/store.cc`, `wal.cc`, `format.cc`, `io.cc` | Store, WAL, on-disk format, file I/O helpers |
-| `src/crc32c.cc` | CRC32C (Castagnoli) |
-| `include/lodestone/exact_index.h` | Brute-force top-k, the ground truth for HNSW recall |
-| `src/hnsw.h` | HNSW graph: build, search, compaction repair |
-| `tools/bench/hnsw_bench.cc` | SIFT1M recall/latency, deletes, concurrent writer |
-| `tests/` | Unit tests, including torn-record and bit-flip recovery tests |
-| `tools/killtest/` | Kill-test runner and the child process it kills |
-| `tools/bench/bench_fsync.cc` | fsync / fdatasync / group-commit cost, for the flush-policy ADR |
-| `scripts/d2-recovery.sh` | D2: recovery time by WAL size |
-| `scripts/d2-index.sh` | D2: open time with the index file vs rebuilding it |
-| `server/` | HTTP server (`http_api.cc` maps requests to `Store` calls) |
-| `clients/python/` | Python client and its end-to-end test |
-| `tools/bench/ann_bench.cc` | D5: Lodestone vs hnswlib vs FAISS, one system per process |
-| `scripts/baselines-setup.sh`, `d5-bench.sh`, `d5-report.py` | Build the pinned baselines, run D5, aggregate it |
-| `docs/adr/` | Decisions |
+```bash
+scripts/killtest.sh 100            # kill the process
+scripts/killtest-powerloss.sh 100  # simulate power loss (needs LazyFS)
+```
 
-## License
+## More
 
-Apache-2.0
+- [Full results, build presets and code layout](docs/details.md)
+- [Design decisions](docs/adr/README.md)
+- [Apache-2.0 licence](LICENSE)

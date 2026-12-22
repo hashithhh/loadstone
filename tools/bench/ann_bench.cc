@@ -16,9 +16,11 @@
 //
 // Flags: --n N  --queries Q  --m 16  --efc 200  --ef 10,16,...  --work DIR
 //        --out FILE (CSV rows appended)  --run R (label for the CSV)
-//        --reuse DIR (lodestone-store only: build into DIR once and keep it;
-//                     later runs open it instead of rebuilding, so search-side
-//                     experiments cost seconds, not 17 minutes)
+//        --reuse DIR (lodestone-store and hnswlib: build into DIR once and keep
+//                     it; later runs open it instead of rebuilding, so
+//                     search-side experiments cost seconds, not 17 minutes)
+//
+// The FAISS rows exist only if FAISS was found at configure time.
 //
 // Every system: single thread for build and search (FAISS OpenMP set to 1),
 // same M and ef_construction, ids 0..n-1, k = 10, recall@10 against the
@@ -26,7 +28,9 @@
 // warm-up queries, then each query timed alone (batch of 1). FAISS also gets a
 // batched row (all queries in one search call, still one thread), because its
 // per-call setup is part of the batch-1 number.
+#ifdef LODESTONE_HAVE_FAISS
 #include <omp.h>
+#endif
 #include <sys/resource.h>
 
 #include <algorithm>
@@ -42,10 +46,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef LODESTONE_HAVE_FAISS
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexHNSW.h>
 #include <faiss/index_io.h>
 #include <faiss/Index.h>
+#endif
 #include <hnswlib/hnswlib.h>
 
 #include "lodestone/distance.h"
@@ -301,11 +307,20 @@ struct Hnswlib : System {
   uint32_t m, efc;
   std::unique_ptr<hnswlib::L2Space> space;
   std::unique_ptr<hnswlib::HierarchicalNSW<float>> idx;
-  Hnswlib(uint32_t m_, uint32_t efc_) : m(m_), efc(efc_) {}
+  fs::path reuse;  // a directory that holds (or will hold) hnswlib.bin
+  Hnswlib(uint32_t m_, uint32_t efc_, fs::path r) : m(m_), efc(efc_), reuse(std::move(r)) {}
   void Build(const Mat& base) override {
     space = std::make_unique<hnswlib::L2Space>(base.dim);
+    if (!reuse.empty() && fs::exists(reuse / "hnswlib.bin")) {
+      idx = std::make_unique<hnswlib::HierarchicalNSW<float>>(space.get(), (reuse / "hnswlib.bin").string());
+      return;
+    }
     idx = std::make_unique<hnswlib::HierarchicalNSW<float>>(space.get(), base.n, m, efc);
     for (size_t i = 0; i < base.n; ++i) idx->addPoint(base.row(i), i);
+    if (!reuse.empty()) {
+      fs::create_directories(reuse);
+      idx->saveIndex((reuse / "hnswlib.bin").string());
+    }
   }
   void SetEf(uint32_t e) override { idx->setEf(e); }
   Ids Search(const float* q) override {
@@ -330,6 +345,7 @@ struct Hnswlib : System {
   }
 };
 
+#ifdef LODESTONE_HAVE_FAISS
 struct FaissBase : System {
   std::unique_ptr<faiss::Index> idx;
   uint32_t dim = 0;
@@ -384,6 +400,7 @@ struct FaissFlat : FaissBase {
   void SetEf(uint32_t) override {}
   bool has_ef() const override { return false; }
 };
+#endif  // LODESTONE_HAVE_FAISS
 
 struct Row {
   double recall, mean, p50, p95, p99, qps;
@@ -407,8 +424,7 @@ Row Measure(System& s, const Mat& q, const std::vector<Ids>& gt) {
 }
 
 void Platform(const Args& a) {
-  std::printf("system: %s | run %s | threads 1 (omp_get_max_threads=%d)\n", a.system.c_str(), a.run.c_str(),
-              omp_get_max_threads());
+  std::printf("system: %s | run %s | threads 1\n", a.system.c_str(), a.run.c_str());
 #if defined(__clang__)
   std::printf("compiler: clang %s", __clang_version__);
 #elif defined(__GNUC__)
@@ -426,14 +442,22 @@ void Platform(const Args& a) {
 #ifdef __AVX512F__
   std::printf(" | bench TU AVX512");
 #endif
-  std::printf("\nhnswlib (header, see build/baselines/VERSIONS) | faiss %d.%d.%d\n", FAISS_VERSION_MAJOR, FAISS_VERSION_MINOR, FAISS_VERSION_PATCH);
+  std::printf("\nhnswlib (header, see build/baselines/VERSIONS)");
+#ifdef LODESTONE_HAVE_FAISS
+  std::printf(" | faiss %d.%d.%d | omp threads %d\n", FAISS_VERSION_MAJOR, FAISS_VERSION_MINOR, FAISS_VERSION_PATCH,
+              omp_get_max_threads());
+#else
+  std::printf(" | built without faiss\n");
+#endif
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   const Args a = Parse(argc, argv);
+#ifdef LODESTONE_HAVE_FAISS
   omp_set_num_threads(1);
+#endif
   Platform(a);
 
   const Mat base = ReadF(a.dir + "/sift_base.fvecs", a.n), q = ReadF(a.dir + "/sift_query.fvecs", a.queries);
@@ -450,9 +474,11 @@ int main(int argc, char** argv) {
   else if (a.system == "lodestone-store")
     sys = std::make_unique<LodestoneStore>(a.m, a.efc, a.reuse.empty() ? work / "store" : fs::path(a.reuse),
                                            !a.reuse.empty());
-  else if (a.system == "hnswlib") sys = std::make_unique<Hnswlib>(a.m, a.efc);
+  else if (a.system == "hnswlib") sys = std::make_unique<Hnswlib>(a.m, a.efc, a.reuse);
+#ifdef LODESTONE_HAVE_FAISS
   else if (a.system == "faiss-hnsw") sys = std::make_unique<FaissHnsw>(a.m, a.efc);
   else if (a.system == "faiss-flat") sys = std::make_unique<FaissFlat>();
+#endif
   else {
     std::fprintf(stderr, "unknown system %s\n", a.system.c_str());
     return 2;

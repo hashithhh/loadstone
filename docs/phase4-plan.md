@@ -1,10 +1,9 @@
-# Phase 4: API and benchmarks — what was built, and the concepts to own
+# Phase 4: API and benchmarks, what was built
 
-Written 2026-12-14. Tracker: Obsidian "Lodestone - Master Progress", Phase 4
-(items 4.1 to 4.4, result D5). Branch `phase4-api-bench`, stacked on
+Written 2026-12-14 (items 4.1 to 4.4, result D5). Branch `phase4-api-bench`, stacked on
 `phase3-hnsw` (PR 2), which is stacked on `phase2-concurrency` (PR 1).
 
-Done entirely in a cloud container while the laptop was away. Every
+Done entirely in a cloud container. Every
 latency in this phase was taken on a 4-vCPU cloud VM and is labelled so; it is
 not comparable to the laptop's D4 numbers.
 
@@ -74,48 +73,14 @@ prefetch experiment did not close it. Full write-up:
 |---|---|
 | 4.1–4.3 code | server, Python client, server tests, bench, baseline setup, SIFT converter |
 | 4.1a, 4.2 docs | `docs/api.md`, ADR-019, report script |
-| 4.3/4.4 | D5 measurement file, README results section, vault notes |
-
-## Concepts to own
-
-1. **Why D5 is measured in process.** hnswlib and FAISS are libraries. Putting
-   HTTP and JSON on Lodestone's side only would make the ratio measure the
-   network stack.
-2. **"Latency at matched recall", not "latency at the same ef".** `ef` means
-   slightly different things in different implementations (FAISS reaches
-   higher recall than hnswlib at the same `ef` here). Comparing at equal
-   recall is the only like-for-like reading; that is why every system gets a
-   curve and the ratio is interpolated.
-3. **p50 vs p95 vs mean.** p95 is what a user waits for on a bad query; the
-   tail is where allocation, cache misses and VM noise show. D5 reports both.
-4. **Medians over runs, and the spread.** Three runs per system, interleaved
-   so a slow phase of the VM hits all systems; the median is reported with the
-   min-max of p95. Recall is identical across runs because single-threaded
-   builds with fixed seeds are deterministic.
-5. **Why compile flags decide a benchmark.** hnswlib picks SIMD by `#ifdef`;
-   building it with `-march=native` on this CPU would give it AVX-512 and
-   Lodestone not. State the flags or the number is meaningless.
-6. **Peak RSS vs steady state.** Peak RSS during Lodestone's durable build is
-   set by the checkpoint, which encodes the whole snapshot and index in memory
-   before writing them (`RunCheckpoint`), not by the data structures. See the
-   D5 file for the numbers and the index-only row for the steady state.
-7. **What a 200 means over HTTP.** Exactly the library's "confirmed". A client
-   that sees a timeout does not know; it retries the idempotent `PUT`.
-8. **Why group commit is a behaviour change, not a tuning knob.** With one
-   flush covering many records, a power cut during writeback can persist a
-   later record without an earlier one. ADR-008 (refuse to start on mid-log
-   corruption) would then refuse to start on a state that is actually fine,
-   so it must change in the same commit (ADR-010, decision pending).
-9. **Interpreting a ratio honestly (ADR-004).** "Lodestone reaches recall R at
-   X× hnswlib's p95 latency", never "faster than". If any ratio is below 1 at
-   some point, say it is within noise unless the spread says otherwise.
+| 4.3/4.4 | D5 measurement file, README results section |
 
 ## Open after this phase
 
-- ADR-010 group commit: decision card posted 2026-12-14 (recommended: keep one
-  fsync per write for now).
-- ADR-014 compaction threshold: still 0.5, decision still open from PR 2.
+- ADR-010 group commit: closed 2026-12-14, one flush per write kept.
+- ADR-014 compaction threshold: closed 2026-12-14, 0.5 kept.
 - Laptop re-run of D5 for laptop latencies, if wanted for the write-up.
-- Checkpoint memory peak (concept 6): stream the snapshot instead of building
-  it in memory. Not done here; it changes the checkpoint path the kill tests
+- Checkpoint memory peak: the checkpoint encodes the whole snapshot and index in
+  memory before writing them (`RunCheckpoint`), which sets peak RSS.
+  Stream the snapshot instead of building it in memory. Not done here; it changes the checkpoint path the kill tests
   cover, so it belongs in its own change with the power-loss run repeated.
