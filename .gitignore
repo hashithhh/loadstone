@@ -6,3 +6,4 @@ compile_commands.json
 /killtest-runs/
 /third_party/lazyfs/
 __pycache__/
+private-notes/
