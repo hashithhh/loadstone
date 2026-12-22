@@ -82,6 +82,30 @@ TEST(HnswGraphTest, RepeatedLinksKeepFirstEncounterOrder) {
   EXPECT_EQ(hits.front().distance, 1.f);
 }
 
+TEST(HnswGraphTest, LivePrefixStopsAtSnapshotAndResetsOnCompaction) {
+  VectorTable t(1, Metric::kL2, HnswParams{.m = 4, .ef_construction = 8});
+  float far = 3.f, near = 0.f;
+  t.Upsert(1, 10, {&far, 1}, {});
+  auto before = t.Read();
+  t.Upsert(2, 20, {&near, 1}, {});
+  ASSERT_TRUE(before.AllRowsLive());
+  auto hits = HnswTopK(before, {&near, 1}, 2, 8);
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(hits.front().id, 10u);
+  t.Upsert(3, 20, {&far, 1}, {});
+  EXPECT_FALSE(t.Read().AllRowsLive());
+  // Force a map growth. The replacement version still shares dead slots.
+  for (uint64_t i = 100; i < 620; ++i) t.Upsert(i, i, {&far, 1}, {});
+  EXPECT_FALSE(t.Read().AllRowsLive());
+  hits = HnswTopK(t.Read(), {&near, 1}, 1, 8);
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(hits.front().distance, 9.f);
+  t.Compact();
+  EXPECT_TRUE(t.Read().AllRowsLive());
+  ASSERT_TRUE(t.Remove(620, 10));
+  EXPECT_FALSE(t.Read().AllRowsLive());
+}
+
 TEST(HnswGraphTest, LevelsFollowTheGeometricLaw) {
   // P(level >= 1) = exp(-1/mL) = 1/M with mL = 1/ln(M) (paper §4.1).
   VectorTable t(kDim, Metric::kL2, HnswParams{.m = 8, .ef_construction = 32});

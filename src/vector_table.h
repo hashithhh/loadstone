@@ -131,6 +131,7 @@ struct Version {
   IdMap map;
   std::atomic<uint64_t> rows{0};     // slots [0, rows) are fully written
   std::atomic<uint64_t> live{0};     // live ids as of `visible`
+  std::atomic<bool> has_deaths{false};
   std::atomic<uint64_t> visible{0};  // the LSN readers may see
 };
 
@@ -155,6 +156,16 @@ class Snapshot {
   uint32_t dim() const { return slots_->dim(); }
 
   size_t rows() const { return rows_; }
+  // Any death at or before lsn_ precedes our acquire of visible. Later
+  // deaths do not matter. Births are nondecreasing, but rows_ may include
+  // an unpublished insert, so check the last birth as well.
+  bool AllRowsLive() const {
+    if (v_->has_deaths.load(std::memory_order_relaxed) || !rows_) return false;
+    size_t off;
+    const auto* c = At(rows_ - 1, &off);
+    return c->birth[off] <= lsn_;
+  }
+
   bool live(size_t slot) const {
     size_t k, o;
     SlotStore::Locate(slot, &k, &o);
@@ -217,7 +228,11 @@ class Snapshot {
 // the search but are never returned. Requires snap.graph().
 inline std::vector<Hit> HnswTopK(const Snapshot& snap, std::span<const float> query, uint32_t k, uint32_t ef) {
   thread_local std::vector<HnswGraph::Cand> found;
-  snap.graph()->Search(query.data(), k, ef, [&snap](uint32_t node) { return snap.live(node); }, &found);
+  const bool all_live = snap.AllRowsLive();
+  snap.graph()->Search(query.data(), k, ef, [&](uint32_t node) {
+    // The graph can grow after we took the snapshot.
+    return all_live ? node < snap.rows() : snap.live(node);
+  }, &found);
   std::vector<Hit> out;
   out.reserve(found.size());
   for (const auto& c : found) out.push_back({snap.id(c.second), c.first});
@@ -274,8 +289,12 @@ class VectorTable {
     if constexpr (!mutants::kPublishBeforeWrite) std::memcpy(c->vecs.get() + o * dim_, vec.data(), dim_ * sizeof(float));
     v.rows.store(s + 1, std::memory_order_release);
 
-    if (old_live != kNoSlot) Death(old_live).store(lsn, std::memory_order_relaxed);
-    else v.live.store(v.live.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    if (old_live != kNoSlot) {
+      v.has_deaths.store(true, std::memory_order_relaxed);
+      Death(old_live).store(lsn, std::memory_order_relaxed);
+    } else {
+      v.live.store(v.live.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
     // Into the graph before `visible` moves, so a reader at this LSN can find it.
     if (index && v.graph) v.graph->Insert(static_cast<uint32_t>(s));
     v.map.Set(id, s);
@@ -290,6 +309,7 @@ class VectorTable {
     const uint64_t s = LiveSlot(id);
     if (s == kNoSlot) return false;
     Version& v = *cur_;
+    v.has_deaths.store(true, std::memory_order_relaxed);
     Death(s).store(lsn, std::memory_order_relaxed);
     v.live.store(v.live.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
     v.visible.store(lsn, std::memory_order_release);
@@ -397,6 +417,7 @@ class VectorTable {
     cur_->map.ForEach([&](uint64_t id, uint64_t s) { nv->map.Set(id, s); });
     nv->rows.store(cur_->rows.load(std::memory_order_relaxed), std::memory_order_relaxed);
     nv->live.store(cur_->live.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    nv->has_deaths.store(cur_->has_deaths.load(std::memory_order_relaxed), std::memory_order_relaxed);
     nv->visible.store(cur_->visible.load(std::memory_order_relaxed), std::memory_order_relaxed);
     Publish(std::move(nv));
   }
