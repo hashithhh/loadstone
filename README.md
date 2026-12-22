@@ -1,5 +1,7 @@
 # Lodestone
 
+Sole developer: Hashith Alakunta.
+
 A vector database written from scratch in C++ that keeps its data when the power goes out.
 
 AI search apps store text and images as vectors, which are long lists of numbers, and look for the
