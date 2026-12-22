@@ -58,6 +58,30 @@ double StoreRecall(const Store& st, uint32_t ef, uint64_t qseed = 777, int queri
   return sum / queries;
 }
 
+TEST(HnswGraphTest, RepeatedLinksKeepFirstEncounterOrder) {
+  // A reader can see duplicate links during a rewrite. The two fresh
+  // neighbours tie, so with ef=1 only the first one should be admitted.
+  VectorTable t(1, Metric::kL2, HnswParams{.m = 2, .ef_construction = 4});
+  for (uint32_t i = 0; i < 3; ++i) {
+    float value = i == 0 ? 9.f : 1.f;
+    t.Upsert(i + 1, i, {&value, 1}, {}, false);
+  }
+  GraphImage img;
+  img.m = 2;
+  img.m0 = 4;
+  img.max_level = 0;
+  img.level.resize(3);
+  img.upper_off.resize(4);
+  img.l0 = {4, 0, 2, 2, 1};
+  img.l0.resize(15);
+  ASSERT_TRUE(t.LoadGraph(img));
+  float q = 0.f;
+  const auto hits = HnswTopK(t.Read(), {&q, 1}, 1, 1);
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(hits.front().id, 2u);
+  EXPECT_EQ(hits.front().distance, 1.f);
+}
+
 TEST(HnswGraphTest, LevelsFollowTheGeometricLaw) {
   // P(level >= 1) = exp(-1/mL) = 1/M with mL = 1/ln(M) (paper §4.1).
   VectorTable t(kDim, Metric::kL2, HnswParams{.m = 8, .ef_construction = 32});

@@ -424,8 +424,20 @@ class HnswGraph {
       if (w.size() >= ef && c.first > w.top().first) break;  // every result is evaluated
       cand.pop();
       ReadList(c.second, lc, &list);
+      // Gather fresh neighbours in place. Marking depends only on list
+      // order, so we can start fetching vectors before updating either heap.
+      size_t fresh = 0;
       for (uint32_t e : list) {
         if (vis.TestAndSet(e)) continue;
+        list[fresh++] = e;
+#if defined(__GNUC__) || defined(__clang__)
+        const float* v = Vec(e);
+        for (size_t j = 0; j < std::min<size_t>(slots_->dim(), 128); j += 32)
+          __builtin_prefetch(v + j);
+#endif
+      }
+      for (size_t i = 0; i < fresh; ++i) {
+        const uint32_t e = list[i];
         const float d = Dist(q, e);
         if (w.size() < ef || d < w.top().first) {
           cand.push({d, e});
