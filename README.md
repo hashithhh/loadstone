@@ -14,12 +14,16 @@ underneath.
 |---|---|
 | Confirmed writes lost in 200 crash trials, 100 of them simulated power cuts | **0** of 77,628 checked operations ([D1](docs/measurements/d1-d2-2026-12-13.md)) |
 | Half-written vectors seen by readers while the store was being killed | **0** in 7.5 million reads ([D3](docs/measurements/d3-2026-12-13.md)) |
-| True top-10 results found when searching one million vectors | **96.3%**, typically in 188 µs on one laptop thread ([D4](docs/measurements/d4-2026-12-14.md)) |
-| Speed against hnswlib and FAISS at 95% recall | **About 1.6× slower** at p95 ([D5](docs/measurements/d5-2026-12-14-cloud.md)) |
+| True top-10 results found when searching one million vectors | **96.3%**, typically in 155 µs on one laptop thread ([D5b](docs/measurements/d5b-laptop.md)) |
+| Speed against hnswlib, a standard library for this, at 95% recall | **About level**: 169 µs against 168 µs at p95. It was 1.22× slower before two fixes ([D5b](docs/measurements/d5b-laptop.md)) |
 
 - Zero failures in 100 trials means the failure rate is probably below about 3%. It isn't proof.
-- The speed comparison ran on a cloud machine with about ±15% noise, so it can't be compared with the
-  laptop numbers. The cause of the gap isn't known yet.
+- The speed result is the median of five rounds on one laptop. hnswlib's own times moved a lot between
+  rounds, so read it as about level, not equal. At 99% recall Lodestone is still 12% slower.
+- It holds while nothing has been deleted or replaced. After that, and until the next compaction, each
+  candidate needs an extra check, which cost about 11% in trial runs.
+- An earlier comparison on a noisy cloud machine, which also included FAISS, had Lodestone about 1.6× slower
+  ([D5](docs/measurements/d5-2026-12-14-cloud.md)). It has not been repeated with the new code.
 
 The crash test can fail, which is what makes it useful. Two deliberately broken builds went through
 the same power-cut test: the one that never flushes to disk failed 99 of 100 trials, and the one that
@@ -36,7 +40,8 @@ write ──▶ log file ──▶ flush to disk ──▶ visible to readers �
 - **Durability:** a write is confirmed only after it has been flushed to disk. A damaged record at the
   very end of the log is dropped, because it was never confirmed. Damage anywhere else stops the store
   from opening, so data is never lost silently.
-- **Search:** an HNSW graph (a layered map of near neighbours) built from the original paper.
+- **Search:** an HNSW graph (a layered map of near neighbours) built from the original paper. It asks the CPU
+  to fetch vectors before they are needed ([ADR-022](docs/adr/022-hnsw-search-memory.md)).
 - **Reads during writes:** one writer and many readers. Readers never wait, and each one sees the store
   as it was at a single moment.
 - **Cost:** one writer and one flush per write.

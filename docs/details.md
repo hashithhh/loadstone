@@ -57,26 +57,30 @@ the survivors. With the index file saved at checkpoint, a 100k store opens in
 [3.4a](measurements/3.4a-2026-12-14-cloud.md),
 [D2 with the index](measurements/d2-index-2026-12-14-cloud.md).
 
-## Against hnswlib and FAISS (D5)
+## Against hnswlib and FAISS (D5, D5b)
 
-**Lodestone is slower than both.** At recall@10 = 0.95 on SIFT1M its p95
-latency is **1.57x hnswlib's and 1.56x FAISS's** (p50: 1.60x and 1.48x);
-across recall 0.90 to 0.99 the ratio is 1.15x to 1.62x. Same `M` (16) and
-`ef_construction` (200) for all three, one thread, AVX2 for everyone, each
-query timed alone, median of 3 runs, hnswlib 0.9.0 and FAISS 1.16.1 built
-from pinned tags. **Measured on a 4-vCPU cloud VM**, whose run-to-run noise is
-around ±15%; not comparable to the laptop numbers above. Recall at a given
-`ef` matches hnswlib to the third decimal; the gap is per-query cost, it
-appears only when the data stops fitting in cache (no gap at 200k vectors),
-and its cause is not pinned down yet (a prefetch experiment did not close
-it). Building the index takes 1.23x hnswlib's time; peak memory during a
-checkpoint is about twice the data. Details, method and open questions:
-[docs/measurements/d5-2026-12-14-cloud.md](measurements/d5-2026-12-14-cloud.md).
+**On a laptop, Lodestone is about level with hnswlib.** On SIFT1M at recall@10 = 0.95 its median p95 is
+168.7 µs against 167.8 µs (1.005x), down from 205.1 µs (1.222x) before the two changes in
+[ADR-022](adr/022-hnsw-search-memory.md): fetching fresh neighbours' vectors early, and checking once,
+not per row, that nothing has been deleted. At recall 0.90 the ratio is 1.06x and at 0.99 it is 1.12x.
+Old and new code return the same bytes for all 600,000 compared results.
+
+What limits this result: one laptop, five interleaved rounds, one thread, `M` 16 and `ef_construction` 200;
+hnswlib's p95 ranged from 146 to 223 µs between rounds; hnswlib ran its own default AVX kernel and Lodestone
+its AVX2/FMA one; and the store held no deleted or replaced rows. After a delete or a replacement, until the
+next compaction, the per-row check returns. In the exploratory trials that path was about 11% slower.
+Method, all rounds and raw files: [D5b](measurements/d5b-laptop.md).
+
+**The earlier cloud comparison (D5) used the old code** and also measured FAISS. There Lodestone's p95 was
+1.57x hnswlib's and 1.56x FAISS's (p50: 1.60x and 1.48x), and 1.15x to 1.62x across recall 0.90 to 0.99, on a
+4-vCPU cloud VM with run-to-run noise around ±15%. It has not been repeated with the new code. Building the
+index took 1.23x hnswlib's time, and peak memory during a checkpoint is about twice the data. Details:
+[D5](measurements/d5-2026-12-14-cloud.md).
 
 ## Inside Nexus (D6)
 
 Lodestone runs as an optional vector backend in
-[Nexus](https://github.com/hashithhh/nexus-ai) (`VECTOR_BACKEND=lodestone`),
+[Nexus](https://github.com/hashithhh/nexus) (`VECTOR_BACKEND=lodestone`),
 beside pgvector, which stays the default. Postgres stays the system of record;
 Lodestone holds a derived copy and every hit is re-checked against Postgres.
 **D6 is an integration result, not a benchmark** (ADR-021): on 405 chunks of
